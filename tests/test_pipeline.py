@@ -21,7 +21,7 @@ from core.sim_analysis import analyze as analyze_sim, load_timeseries, parse_err
 from core.sim_runner import check_inputs_for_topology, run_check  # noqa: E402
 from core.operation import Machine, distribute  # noqa: E402
 from core.weather import design_wetbulb, wetbulb  # noqa: E402
-from core.spec import (ChillerUnit, DayPlan, ProjectConfig, Stage, TowerRow, UserChiller,  # noqa: E402
+from core.spec import (pump_power_w, ChillerUnit, DayPlan, ProjectConfig, Stage, TowerRow, UserChiller,  # noqa: E402
                        preset_lmw200afv)
 from core.plant_edit import other_chillers  # noqa: E402
 from core.topology import analyze  # noqa: E402
@@ -100,6 +100,7 @@ def test_renormalize_and_fit():
 
 def test_build_and_checks():
     cfg, ex = _cfg()
+    cfg.pump_system = "single"                    # 共用泵浦（一次／二次泵另外測）
     doc = IDFDocument.load(BUILDING, IDD_)
     topo = analyze(doc, "Big Chiller")
     cfg.pumps = default_pumps(cfg, doc, topo)
@@ -180,7 +181,7 @@ def test_multi_chiller_build():
     doc = IDFDocument.load(BUILDING, IDD_)
     assert other_chillers(doc, "Big Chiller") == [("Chiller:ConstantCOP", "Little Chiller")]
     cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
-    assert [round(p.max_flow_m3s * 60000) for p in cfg.pumps] == [7000, 8750]       # 共用泵浦 = 水量加總
+    assert [round(p.max_flow_m3s * 60000) for p in cfg.pumps] == [7060, 8718]       # 泵浦最大流量 = 各台水量加總
     changes = build_idf(doc, cfg, EXAMPLES)
     d2 = IDFDocument(doc.render(), IDD_)
     topo = analyze(d2, "LMW-200AFV")
@@ -302,6 +303,17 @@ def test_schedules_and_design_days():
         assert so[0].fields[3] == "冰機建置系統 運轉時間 冰機"
         assert d2.get_field(lp.chw_loop.obj, "Availability Manager List Name") == "冰機建置系統 冰水迴路 可用清單"
         assert all(d2.get_field(o, "Availability Manager List Name") == "冰機建置系統 空調箱 可用清單" for o in d2.all("AirLoopHVAC"))
+        # 送風機、末端風箱跟盤管同一個運轉時間
+        fans, terms = d2.all("Fan:ConstantVolume", "Fan:VariableVolume"), d2.all("AirTerminal:SingleDuct:ConstantVolume:Reheat",
+                                                                                 "AirTerminal:SingleDuct:VAV:Reheat")
+        assert fans and terms
+        assert all(d2.get_field(o, "Availability Schedule Name") == "冰機建置系統 運轉時間 盤管" for o in fans + terms)
+        # 空調箱送風溫度固定 12.8°C（原本是季節時間表）
+        sat = [o for o in d2.all("SetpointManager:Scheduled") if o.fields[2] == "冰機建置系統 空調箱送風溫度"]
+        assert sat and d2.get("Schedule:Compact", "冰機建置系統 空調箱送風溫度").fields[-1] == "12.8"
+        assert not [o for o in d2.all("SetpointManager:Scheduled") if o.fields[2] == "Seasonal Reset Supply Air Temp Sch"]
+        from core.checks import check_supply_air
+        assert {c.item: c.level for c in check_supply_air(cfg, d2)}["空調箱送風溫度固定"] == "pass"
         dd = d2.all("SizingPeriod:DesignDay")
         assert len(dd) == 2, [o.name for o in dd]
         cool = next(o for o in dd if "冷房" in o.name)
@@ -360,7 +372,9 @@ def test_tower_design_from_schedule():
     """冷卻水迴路設計條件照冷卻水塔設備表；設定可以改（換案場）；水量差太多會提醒；重新上傳不重複。"""
     cfg, ex = _two_chillers()
     t = cfg.towers
-    t.rows = [TowerRow("CT-1", 3, 3000.0, 11.0, 1)]
+    from core.spec import TowerSpec
+    t.rows = TowerSpec.from_dict({"rows": [vars(TowerRow("CT-1", 3, 3000.0, 11.0, 1))]}).rows   # 舊設定檔一列 3 座 → 拆成 3 列
+    assert [r.name for r in t.rows] == ["CT-1-1", "CT-1-2", "CT-1-3"] and all(r.count == 1 for r in t.rows)
     t.t_in, t.t_out, t.wetbulb, t.cw_approach, t.cw_min = 36.0, 31.0, 27.0, 4.0, 20.0
     assert cfg.tower_design() == (31.0, 5.0)
     doc = IDFDocument.load(BUILDING, IDD_)
@@ -376,7 +390,7 @@ def test_tower_design_from_schedule():
     topo = analyze(d2, "LMW-200AFV")
     flow = [c for c in check_pumps_and_building(cfg, d2, topo) if c.item == "冷卻水塔水量 ≈ 冰機冷卻水量"]
     assert flow and flow[0].level == "pass"               # 9000 ÷ 8750
-    t.rows[0].count = 1
+    t.rows = t.rows[:1]
     flow = [c for c in check_pumps_and_building(cfg, d2, topo) if c.item == "冷卻水塔水量 ≈ 冰機冷卻水量"]
     assert flow and flow[0].level == "warn"
     # 重新上傳系統輸出的 IDF 再產生一次：曲線、設定點、外氣停機都不重複
@@ -604,3 +618,97 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+def test_primary_secondary_pumps():
+    """一次／二次泵（預設）：每台冰機前面一台定頻一次冰水泵、原本的冰水泵移到需求端當二次泵、CommonPipe、ConstantFlow；
+    冷卻水泵 = 各台冷卻水泵合併（流量、耗電加總，線性曲線）；重新上傳輸出檔再做一次結果不變。"""
+    from core.plant_edit import undo_primary_secondary
+    from core.pipeline import effective_pumps
+    cfg, ex = _two_chillers()
+    assert cfg.pump_system == "primary_secondary"
+    cfg.units[1].chp_head_m, cfg.units[1].cwp_head_m = 12.7, 19.1
+    doc = IDFDocument.load(BUILDING, IDD_)
+    cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+    assert cfg.pumps[0].head_m == 33.4 and cfg.pumps[0].min_flow_frac == 0.3
+    cw = [p for p in effective_pumps(cfg) if p.role == "cw"][0]
+    assert cw.curve_order == "linear" and cw.coeffs == [0.0, 1.0, 0.0, 0.0] and cw.min_flow_frac == 0
+    build_idf(doc, cfg, EXAMPLES)
+    text = doc.render()
+    d2 = IDFDocument(text, IDD_)
+    lp = d2.all("PlantLoop")[0]
+    chw = [o for o in d2.all("PlantLoop") if d2.get_field(o, "Common Pipe Simulation") == "CommonPipe"]
+    assert len(chw) == 1
+    for u in cfg.units:
+        pump = d2.get("Pump:ConstantSpeed", f"冰機建置系統 {u.name} 一次冰水泵")
+        assert pump is not None
+        assert abs(as_float(d2.get_field(pump, "Design Flow Rate")) - u.user.chw_m3s) < 1e-6
+        ch = d2.get("Chiller:Electric:EIR", u.name)
+        assert d2.get_field(ch, "Chiller Flow Mode") == "ConstantFlow"
+        br = [b for b in d2.all("Branch") if u.name in b.fields]
+        b = [b for b in br if f"冰機建置系統 {u.name} 一次冰水泵" in b.fields][0]
+        assert b.fields[2] == "Pump:ConstantSpeed" and b.fields[6] == "Chiller:Electric:EIR"
+        assert b.fields[5] == b.fields[8] == d2.get_field(ch, "Chilled Water Inlet Node Name")    # 泵浦出口 = 冰機入口
+    sec = d2.get("Pump:VariableSpeed", "Circ Pump")
+    assert d2.get_field(sec, "Outlet Node Name") == "冰機建置系統 二次冰水泵出口節點"
+    dem = [b for b in d2.all("Branch") if "Circ Pump" in b.fields][0]
+    assert dem.fields[2] == "Pump:VariableSpeed" and dem.name.lower().startswith("cooling demand")
+    assert d2.get("Pipe:Adiabatic", "冰機建置系統 冰水一次側入口管") is not None
+    exp_sec = pump_power_w(cfg.total_chw_m3s(), 33.4, cfg.pump_eff)                # 二次泵耗電自動算
+    assert abs(as_float(d2.get_field(sec, "Design Power Consumption")) - exp_sec) < 1
+    assert abs(as_float(d2.get_field(sec, "Design Maximum Flow Rate")) - cfg.total_chw_m3s()) < 1e-6
+    cp = d2.get("Pump:VariableSpeed", "Cond Circ Pump")
+    expect_w = sum(pump_power_w(u.user.cw_m3s, u.cwp_head_m, cfg.pump_eff) for u in cfg.units)
+    assert abs(as_float(d2.get_field(cp, "Design Power Consumption")) - expect_w) < 1
+    # 重新上傳：還原後再做一次，結果一樣
+    d3 = IDFDocument(text, IDD_)
+    undo_primary_secondary(d3)
+    assert not [o for o in d3.all("Pump:ConstantSpeed") if "一次冰水泵" in o.name]
+    assert d3.get("Pipe:Adiabatic", "冰機建置系統 冰水一次側入口管") is None
+    d4 = IDFDocument(text, IDD_)
+    cfg.chiller_object = cfg.units[0].name
+    cfg.pumps = default_pumps(cfg, d4, analyze(d4, cfg.chiller_object))
+    assert cfg.pumps[0].object_name == "Circ Pump"
+    build_idf(d4, cfg, EXAMPLES)
+    norm = lambda t: [l.split("!-")[0].strip() for l in t.splitlines() if l.strip() and not l.strip().startswith("!")]
+    assert norm(d4.render()) == norm(text)
+    # 檢查：揚程 0 → fail
+    cfg.units[0].chp_head_m = 0
+    from core.checks import check_primary_secondary
+    assert any(c.level == "fail" and "一次冰水泵揚程" in c.item for c in check_primary_secondary(cfg))
+
+
+def test_cw_op_range_auto():
+    """冷卻水進水操作範圍 = 冷卻水出水溫度下限 ～ 最高濕球 + 接近溫度；沒有氣象檔用設計濕球。"""
+    cfg, _ = _two_chillers()
+    assert cfg.sync_cw_op_range(None) == (21.0, 32.0)                  # 設計濕球 29 + 3
+    assert all((u.user.op_tcond_min, u.user.op_tcond_max) == (21.0, 32.0) for u in cfg.units)
+    assert cfg.sync_cw_op_range(16.0) == (21.0, 21.0)                  # 很冷的地方：被下限擋住
+    cfg.towers.cw_min, cfg.towers.cw_approach = 20.0, 4.0
+    assert cfg.sync_cw_op_range(28.2) == (20.0, 32.2)
+
+
+def test_supply_air_singlezone_replaced():
+    """送風出口用 SetpointManager:SingleZone:Reheat 的空調箱：換成固定溫度，檢查提醒原本跟著區域負載變；取消時不動。"""
+    from core.schedules import apply_supply_air, supply_air_managers
+    from core.checks import check_supply_air
+    doc = IDFDocument.load(BUILDING, IDD_)
+    old = [o for o, al in supply_air_managers(doc)][0]
+    target = old.fields[-1]
+    i = doc.objects.index(old)
+    doc.remove(old)
+    from core.idf import IDFObject
+    doc.objects.insert(i, IDFObject(type="SetpointManager:SingleZone:Reheat",
+                                    fields=["SZ SAT", "Temperature", "10", "50", "West Zone", "Zone 1 Node", "Zone 1 Inlet Node", target]))
+    assert [o.type for o, _ in supply_air_managers(doc)] == ["SetpointManager:SingleZone:Reheat"]
+    cfg, _ = _two_chillers()
+    log = apply_supply_air(doc, 13.5)
+    assert log and [o.type for o, _ in supply_air_managers(doc)] == ["SetpointManager:Scheduled"]
+    lv = {c.item: c.level for c in check_supply_air(cfg, doc)}
+    assert lv["原本送風溫度跟著區域負載變"] == "warn"
+    cfg.schedules.apply_sat = False
+    assert check_supply_air(cfg, doc)[0].detail.startswith("沿用")
+    # 送風溫度跟冰水溫度差太少 → 提醒
+    cfg.schedules.apply_sat, cfg.schedules.supply_air_c = True, 12.0
+    cfg.schedules.chw_setpoint["夏"] = 10.0
+    assert {c.item: c.level for c in check_schedules(cfg)}["送風溫度比冰水出水溫度高 5°C 以上"] == "warn"

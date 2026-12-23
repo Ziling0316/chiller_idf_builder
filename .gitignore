@@ -12,3 +12,6 @@ venv/
 .DS_Store
 .env
 .env.*
+
+# 模擬與測試輸出
+runs/

@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from .checks import Check
-from .pipeline import CurveSet
+from .pipeline import CurveSet, effective_pumps
 from .spec import ProjectConfig
 
 
@@ -151,7 +151,7 @@ def analyze(df: pd.DataFrame, cfg: ProjectConfig, cs_map: Dict[str, CurveSet], p
         col = f"pump{i}_kg_s"
         if col not in df or df[col].isna().all():
             continue
-        ps = next((p for p in cfg.pumps if p.object_name.lower() == name.lower()), None)
+        ps = next((p for p in effective_pumps(cfg) if p.object_name.lower() == name.lower()), None)
         if ps is None or not ps.max_flow_m3s:
             continue
         frac = df.loc[any_on, col] / (ps.max_flow_m3s * 999.0)

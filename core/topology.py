@@ -38,6 +38,9 @@ class LoopInfo:
     def pumps(self) -> List[Component]:
         return [c for c in self.supply_components if c.type.lower() in {p.lower() for p in PUMP_TYPES}]
 
+    def demand_pumps(self) -> List[Component]:
+        return [c for c in self.demand_components if c.type.lower() in {p.lower() for p in PUMP_TYPES}]
+
     def towers(self) -> List[Component]:
         return [c for c in self.supply_components if c.type.lower().startswith(TOWER_PREFIX)]
 

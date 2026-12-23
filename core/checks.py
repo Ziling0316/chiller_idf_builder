@@ -14,8 +14,8 @@ import numpy as np
 from .curves import EIRFPLR_BUMP_TOL, Curve, eirfplr_shape, reproduce_iplv, iplv_value
 from .dataset import ExampleChiller
 from .idf import IDFDocument, as_float, is_auto, version_major_minor
-from .pipeline import CurveSet
-from .spec import LPM_TO_M3S, M_AQ_TO_PA, ProjectConfig
+from .pipeline import CurveSet, effective_pumps
+from .spec import LPM_TO_M3S, M_AQ_TO_PA, ProjectConfig, pump_power_w
 from .topology import PUMP_TYPES, Topology
 
 CP_WATER = 4.186      # kJ/kg·K
@@ -333,6 +333,61 @@ def check_towers(cfg: ProjectConfig, doc: IDFDocument, topo: Topology) -> List[C
     return out
 
 
+def check_primary_secondary(cfg: ProjectConfig) -> List[Check]:
+    """一次／二次泵：每台冰機的一次冰水泵、冷卻水泵。"""
+    out: List[Check] = []
+    G = "泵浦"
+    rows = []
+    for u in cfg.units:
+        for what, head, flow in (("一次冰水泵", u.chp_head_m, u.user.chw_m3s), ("冷卻水泵", u.cwp_head_m, u.user.cw_m3s)):
+            if head is None or head <= 0:
+                out.append(Check("fail", G, f"{u.name} {what}揚程", "揚程要大於 0。", "請填泵浦設備表的揚程（m）。"))
+            elif head > 60:
+                out.append(Check("warn", G, f"{u.name} {what}揚程", f"{head:g} m，比一般{what}高很多。",
+                                 "請確認單位是公尺水柱（m），不是 kPa。"))
+        rows.append(f"{u.name}：一次冰水泵 {u.user.chw_lpm:,.0f} LPM／{u.chp_head_m:g} m／"
+                    f"{pump_power_w(u.user.chw_m3s, u.chp_head_m, cfg.pump_eff) / 1000:.1f} kW，"
+                    f"冷卻水泵 {u.user.cw_lpm:,.0f} LPM／{u.cwp_head_m:g} m／"
+                    f"{pump_power_w(u.user.cw_m3s, u.cwp_head_m, cfg.pump_eff) / 1000:.1f} kW")
+    out.append(Check("info", G, "每台冰機的定頻泵浦（耗電 = 水量 × 揚程 ÷ 總效率）", "；".join(rows),
+                     "泵浦設備表寫的是馬達額定 kW，實際耗電通常比較低，這裡用水量和揚程算。"))
+    if not 0.4 <= cfg.pump_eff <= 0.95:
+        out.append(Check("warn", G, "泵浦總效率", f"{cfg.pump_eff:g}", "泵浦效率 × 馬達效率通常在 0.6～0.85 之間。"))
+    heads = {round(u.cwp_head_m, 3) for u in cfg.units}
+    if len(heads) > 1:
+        out.append(Check("info", G, "冷卻水泵合併計算",
+                         "各台冷卻水泵揚程不同。EnergyPlus 裡冷卻水泵是一台變頻泵浦、耗電跟流量成正比，揚程用水量加權平均，"
+                         "所以單開某一台冰機時，冷卻水泵耗電會和實際那台泵浦差幾個百分比。"))
+    out.append(Check("info", G, "Chiller Flow Mode", "一次冰水泵是定頻：所有冰機設成 ConstantFlow（開機時冰水量固定）。"))
+    return out
+
+
+def check_supply_air(cfg: ProjectConfig, doc: IDFDocument) -> List[Check]:
+    """空調箱送風溫度：產生的 IDF 裡每個空調箱的送風溫度是不是都改成固定值了。"""
+    from .schedules import SCHED, supply_air_managers, supply_outlet_nodes
+    s = cfg.schedules
+    G = "排程與溫度"
+    out: List[Check] = []
+    if not s.apply_sat:
+        return [Check("info", G, "空調箱送風溫度", "沿用建築檔原本的設定。")]
+    airloops = sorted(set(supply_outlet_nodes(doc).values()))
+    if not airloops:
+        return [Check("info", G, "空調箱送風溫度", "建築檔沒有空調箱（AirLoopHVAC），送風溫度設定不適用。")]
+    mgrs = supply_air_managers(doc)
+    done = {al for o, al in mgrs if doc.get_field(o, "Schedule Name") == SCHED["sat"]}
+    miss = [al for al in airloops if al not in done]
+    out.append(Check("warn" if miss else "pass", G, "空調箱送風溫度固定",
+                     (f"{'、'.join(sorted(done))} 固定 {s.supply_air_c:g}°C" if done else "") +
+                     (f"；找不到 {'、'.join(miss)} 送風出口的溫度設定，沿用建築檔原本的控制" if miss else ""),
+                     "這些空調箱的送風溫度可能是設在盤管出口等其他節點，請檢查建築檔。" if miss else ""))
+    single = sorted({al for o, al in mgrs if "SingleZone" in (o.tag or "")})
+    if single:
+        out.append(Check("warn", G, "原本送風溫度跟著區域負載變",
+                         f"{'、'.join(single)} 原本用 SetpointManager:SingleZone（送風溫度依區域負載調整），現在固定 {s.supply_air_c:g}°C。",
+                         "定風量又沒有再熱的空調箱，負載小時室溫可能會偏低；要保留原本的控制，可以取消「由系統設定」。"))
+    return out
+
+
 def check_pumps_and_building(cfg: ProjectConfig, doc: IDFDocument, topo: Topology) -> List[Check]:
     out: List[Check] = []
     G, B = "泵浦", "建築檔"
@@ -354,10 +409,17 @@ def check_pumps_and_building(cfg: ProjectConfig, doc: IDFDocument, topo: Topolog
         out.append(Check("pass" if on_loop == want else "fail", B, "冰水迴路上的冰機",
                          "、".join(on_loop) + ("" if on_loop == want else f"（應該是：{'、'.join(want)}）")))
 
-    for ps in cfg.pumps:
-        role = "冰水泵" if ps.role == "chw" else "冷卻水泵"
+    ps_mode = cfg.pump_system == "primary_secondary"
+    if ps_mode:
+        out += check_primary_secondary(cfg)
+    for ps in effective_pumps(cfg):
+        role = ("二次冰水泵" if ps_mode else "冰水泵") if ps.role == "chw" else "冷卻水泵"
         if not ps.object_name:
-            out.append(Check("warn", G, f"{role}", "沒有指定要修改哪一台泵浦，這台泵浦會維持建築檔原本的設定。"))
+            if ps_mode and ps.role == "chw":
+                out.append(Check("fail", G, role, "一次／二次泵要選冰水迴路上的冰水泵（它會移到需求端變成二次冰水泵）。",
+                                 "沒選的話，原本的泵浦會和每台冰機的一次冰水泵串在一起。"))
+            else:
+                out.append(Check("warn", G, f"{role}", "沒有指定要修改哪一台泵浦，這台泵浦會維持建築檔原本的設定。"))
             continue
         obj = doc.find_by_name(ps.object_name, PUMP_TYPES)
         if obj is None:
@@ -384,7 +446,7 @@ def check_pumps_and_building(cfg: ProjectConfig, doc: IDFDocument, topo: Topolog
             if ps.curve_order == "cubic":
                 out.append(Check("info", G, f"{role}耗電曲線",
                                  "純 3 次方是理想值（相似定律），實際系統有壓差控制時省電會比較少，等於「省電上限」。"))
-            if ps.min_flow_frac <= 0:
+            if ps.min_flow_frac <= 0 and not (ps_mode and ps.role == "cw"):
                 hint = ("請填原廠的冰機最低冰水量。送審資料 p.10 冰水器流速範圍 1～2.1 m/s，推得最低流量不低於額定的約 48%。"
                         if ps.role == "chw" else "請填原廠的冷凝器最低水量（送審資料只寫了流速上限 2.5 m/s）。")
                 out.append(Check("warn", G, f"{role}最低流量",
@@ -395,7 +457,7 @@ def check_pumps_and_building(cfg: ProjectConfig, doc: IDFDocument, topo: Topolog
 
     # 迴路最大流量、冷卻水塔
     for lp, role in ((topo.chw_loop, "chw"), (topo.cw_loop, "cw")):
-        ps = next((p for p in cfg.pumps if p.role == role and p.object_name), None)
+        ps = next((p for p in effective_pumps(cfg) if p.role == role and p.object_name), None)
         if lp is None or ps is None:
             continue
         mx = doc.get_field(lp.obj, "Maximum Loop Flow Rate")
@@ -411,6 +473,7 @@ def check_pumps_and_building(cfg: ProjectConfig, doc: IDFDocument, topo: Topolog
             out.append(Check("pass" if ok else "fail", B, f"{lp.name} 最大流量 ≥ 泵浦流量",
                              f"迴路 {v * 60000:.0f} LPM、泵浦 {ps.max_flow_m3s * 60000:.0f} LPM",
                              "" if ok else "迴路最大流量會把泵浦流量卡住，冰機拿不到額定水量。勾選「自動調整迴路最大流量」。"))
+    out += check_supply_air(cfg, doc)
     if topo.cw_loop:
         out += check_towers(cfg, doc, topo)
         chw_outs = {u.name: u.user.chw_supply for u in cfg.units}
@@ -479,6 +542,15 @@ def check_schedules(cfg: ProjectConfig) -> List[Check]:
     months = list(s.season_start.values())
     if len(set(months)) != len(months):
         out.append(Check("fail", G, "四季起始月份", "有兩季的起始月份一樣。"))
+    if s.apply_sat:
+        chw_hi = max(s.chw_setpoint.values())
+        gap = s.supply_air_c - chw_hi
+        lvl = "warn" if gap < 3 else ("info" if gap < 5 else "pass")
+        out.append(Check(lvl, G, "送風溫度比冰水出水溫度高 5°C 以上",
+                         f"送風 {s.supply_air_c:g}°C、冰水最高 {chw_hi:g}°C，相差 {gap:g}°C",
+                         "" if lvl == "pass" else
+                         "盤管出風大約只能冷到冰水溫度 + 3～6°C。差太少時冰水閥會全開還是做不到，實際送風溫度會自然浮高、"
+                         "室內偏熱偏濕。RL 把冰水溫度調高時也會遇到這個情況，獎勵要包含舒適度（PMV 或濕度）。"))
     lo, hi = chw_valid_range(cfg)
     if lo > hi:
         out.append(Check("fail", G, "冰水出水溫度", f"各冰機曲線的冰水出水溫度有效範圍沒有交集（{lo:g} > {hi:g}°C）。",

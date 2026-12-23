@@ -22,11 +22,23 @@ SCHED = {                                   # 溫度時間表
     "chw": f"{TAG} 冰水出水溫度",
     "zone_cool": f"{TAG} 室內冷氣溫度",
     "zone_heat": f"{TAG} 暖氣開啟溫度",
+    "sat": f"{TAG} 空調箱送風溫度",
 }
 RUN = {g: f"{TAG} 運轉時間 {GROUPS[g].split('（')[0]}" for g in GROUPS}     # 運轉時間表
 HEAT_OFF_C = 5.0          # 不開暖氣時，暖氣設定溫度放到這麼低，實際上不會開
 COIL_TYPES = ["Coil:Cooling:Water", "Coil:Cooling:Water:DetailedGeometry"]
 ZONE_UNIT_TYPES = ["ZoneHVAC:FourPipeFanCoil"]
+FAN_TYPES = ["Fan:ConstantVolume", "Fan:VariableVolume", "Fan:OnOff", "Fan:SystemModel", "Fan:ComponentModel"]
+TERMINAL_TYPES = ["AirTerminal:SingleDuct:ConstantVolume:Reheat", "AirTerminal:SingleDuct:ConstantVolume:NoReheat",
+                  "AirTerminal:SingleDuct:VAV:Reheat", "AirTerminal:SingleDuct:VAV:NoReheat",
+                  "AirTerminal:SingleDuct:VAV:Reheat:VariableSpeedFan", "AirTerminal:SingleDuct:VAV:HeatAndCool:Reheat",
+                  "AirTerminal:SingleDuct:VAV:HeatAndCool:NoReheat", "AirTerminal:SingleDuct:SeriesPIU:Reheat",
+                  "AirTerminal:SingleDuct:ParallelPIU:Reheat", "AirTerminal:SingleDuct:ConstantVolume:FourPipeInduction",
+                  "AirTerminal:SingleDuct:ConstantVolume:CooledBeam", "AirTerminal:DualDuct:ConstantVolume",
+                  "AirTerminal:DualDuct:VAV", "AirTerminal:DualDuct:VAV:OutdoorAir"]
+# 會設定空調箱送風溫度的 SetpointManager（MixedAir、OutdoorAirPretreat 是跟著參考節點走，不用換）
+SAT_MANAGER_SKIP = {"setpointmanager:mixedair", "setpointmanager:outdoorairpretreat"}
+SAT_TAG = f"{TAG}：空調箱送風溫度固定"
 
 
 # ---------------------------------------------------------------------- 時間表物件
@@ -216,6 +228,10 @@ def apply_schedules(doc: IDFDocument, cfg: ProjectConfig, first_chiller: str) ->
                 n += 1
         log.append(("Schedule:Compact", SCHED["zone_cool"], "整個物件", "", "新增", f"室內溫度時間表（{n} 個恆溫器改用）"))
 
+    # ---- 空調箱送風溫度
+    if s.apply_sat:
+        log += apply_supply_air(doc, s.supply_air_c)
+
     # ---- 運轉時間
     g = s.groups
     for key in GROUPS:
@@ -249,6 +265,11 @@ def apply_schedules(doc: IDFDocument, cfg: ProjectConfig, first_chiller: str) ->
     if g["coil"].apply:
         for o in doc.all(*COIL_TYPES, *ZONE_UNIT_TYPES):
             _set(doc, o, "Availability Schedule Name", RUN["coil"], log, "盤管運轉時間")
+        # 送風機、末端風箱也要一起改，不然會被建築檔原本比較短的時間表擋住
+        for o in doc.all(*FAN_TYPES):
+            _set(doc, o, "Availability Schedule Name", RUN["coil"], log, "送風機運轉時間（跟盤管一致）")
+        for o in doc.all(*TERMINAL_TYPES):
+            _set(doc, o, "Availability Schedule Name", RUN["coil"], log, "末端風箱運轉時間（跟盤管一致）")
         airloops = doc.all("AirLoopHVAC")
         if airloops:
             lst = _avail_list(doc, f"{TAG} 空調箱", RUN["coil"])
@@ -307,4 +328,64 @@ def apply_oa_lockout(doc: IDFDocument, cfg: ProjectConfig, first_chiller: str) -
         lst.modified = True
     log.append(("AvailabilityManager:LowTemperatureTurnOff", OA_LOCKOUT, "整個物件", "", "新增",
                 f"外氣乾球低於 {float(temp):g}°C 時冰水系統停機（排在 {lst_name} 最前面）"))
+    return log
+
+
+# ---------------------------------------------------------------------- 空調箱送風溫度
+def _nodes_of(doc: IDFDocument, name: str) -> set:
+    """節點名稱或 NodeList 名稱 → 節點集合（小寫）。"""
+    key = name.strip().lower()
+    for nl in doc.all("NodeList"):
+        if nl.name.strip().lower() == key:
+            return {v.strip().lower() for v in nl.fields[1:] if v.strip()}
+    return {key} if key else set()
+
+
+def supply_outlet_nodes(doc: IDFDocument) -> Dict[str, str]:
+    """每個空調箱（AirLoopHVAC）的送風出口節點 → 空調箱名稱。"""
+    out = {}
+    for al in doc.all("AirLoopHVAC"):
+        for n in _nodes_of(doc, doc.get_field(al, "Supply Side Outlet Node Names")):
+            out[n] = al.name
+    return out
+
+
+def supply_air_managers(doc: IDFDocument) -> List[tuple]:
+    """設定空調箱送風出口溫度的 SetpointManager：[(物件, 空調箱名稱)]。"""
+    outlets = supply_outlet_nodes(doc)
+    found = []
+    for o in doc.all():
+        t = o.type.lower()
+        if not t.startswith("setpointmanager:") or t in SAT_MANAGER_SKIP or not o.fields:
+            continue
+        if doc.has_field(o.type, "Control Variable") and doc.get_field(o, "Control Variable").strip().lower() != "temperature":
+            continue
+        if not doc.has_field(o.type, "Control Variable") and "humidity" in t:
+            continue
+        target = (doc.get_field(o, "Setpoint Node or NodeList Name") if doc.has_field(o.type, "Setpoint Node or NodeList Name")
+                  else o.fields[-1])
+        hit = _nodes_of(doc, target) & set(outlets)
+        if hit:
+            found.append((o, outlets[sorted(hit)[0]]))
+    return found
+
+
+def apply_supply_air(doc: IDFDocument, temp_c: float) -> List[tuple]:
+    """空調箱送風溫度固定成 temp_c：送風出口上原本的溫度設定（時間表、依區域負載、依室外溫度…）
+    都換成 SetpointManager:Scheduled + 固定溫度時間表。混風（MixedAir）跟著參考節點走，不用改。"""
+    log: List[tuple] = []
+    _put(doc, constant_schedule(SCHED["sat"], temp_c))
+    for o, al in supply_air_managers(doc):
+        if o.type.lower() == "setpointmanager:scheduled":
+            _set(doc, o, "Schedule Name", SCHED["sat"], log, f"空調箱 {al} 送風溫度固定 {temp_c:g}°C")
+            if not o.tag:
+                o.tag = f"{SAT_TAG}（原本是 {o.type}）"
+            continue
+        target = (doc.get_field(o, "Setpoint Node or NodeList Name") if doc.has_field(o.type, "Setpoint Node or NodeList Name")
+                  else o.fields[-1])
+        new = IDFObject(type="SetpointManager:Scheduled", fields=[o.name, "Temperature", SCHED["sat"], target], pre="\n",
+                        modified=True, tag=f"{SAT_TAG}（原本是 {o.type}）")
+        doc.objects.insert(doc.objects.index(o), new)
+        doc.remove(o)
+        log.append((o.type, o.name, "整個物件", o.type, "SetpointManager:Scheduled", f"空調箱 {al} 送風溫度固定 {temp_c:g}°C"))
     return log

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Set, Tuple
 
 from .idf import IDFDocument, IDFObject
+from .spec import RHO_G, pump_power_w
 from .topology import CHILLER_TYPES, PUMP_TYPES, analyze
 
 _PUMPS = {p.lower() for p in PUMP_TYPES}
@@ -684,3 +685,183 @@ def building_problem(doc: IDFDocument, base: str) -> str:
     except ValueError as e:
         return f"冰機沒辦法複製：{e}"
     return ""
+
+
+# ====================================================================== 一次／二次泵
+PRIMARY_PUMP_SUFFIX = "一次冰水泵"
+SECONDARY_PIPE = "冰機建置系統 冰水一次側入口管"
+
+
+def primary_pump_name(chiller: str) -> str:
+    return f"冰機建置系統 {chiller} {PRIMARY_PUMP_SUFFIX}"
+
+
+def is_primary_pump(name: str) -> bool:
+    n = name.strip()
+    return n.startswith("冰機建置系統 ") and n.endswith(PRIMARY_PUMP_SUFFIX)
+
+
+def _set_groups(b: IDFObject, groups: List[Tuple[str, str, str, str]]) -> None:
+    b.fields = list(b.fields[:2]) + [v for g in groups for v in g]
+    b.modified = True
+
+
+def _replace_node(doc: IDFDocument, obj: IDFObject, old: str, new: str, kind: str = "inlet") -> bool:
+    """把物件裡等於 old 的入口（或出口）節點欄位改成 new。IDD 子集沒有這個型式時，改第一個等於 old 的欄位。"""
+    try:
+        d = doc.idd.obj(obj.type)
+    except Exception:
+        d = None
+    if d is None:
+        for k in range(1, len(obj.fields)):
+            if obj.fields[k].strip().lower() == old.strip().lower():
+                obj.fields[k] = new
+                obj.modified = True
+                return True
+        return False
+    for k, fd in enumerate(d.fields):
+        nm = fd.name.lower()
+        if "node name" in nm and kind in nm and k < len(obj.fields) and obj.fields[k].strip().lower() == old.strip().lower():
+            obj.fields[k] = new
+            obj.modified = True
+            return True
+    return False
+
+
+SECONDARY_OUT = "冰機建置系統 二次冰水泵出口節點"
+
+
+def undo_primary_secondary(doc: IDFDocument) -> List[Tuple[str, str, str]]:
+    """
+    還原之前輸出時做的一次／二次泵（重新上傳系統輸出的 IDF 時用）：拿掉每台冰機前面的一次冰水泵，
+    二次冰水泵從需求端移回供應端入口（換掉那段管子），Common Pipe Simulation 清空。
+    沒有做過的檔案不會有任何改變。
+    """
+    log = []
+    for b in doc.all("Branch"):
+        gs = _groups(b)
+        if not any(is_primary_pump(n) for _, n, _, _ in gs):
+            continue
+        new_gs = []
+        carry = None          # 被拿掉的泵浦（入口, 出口），下一個元件的入口接回泵浦的入口
+        for t, n, i_node, o_node in gs:
+            if is_primary_pump(n):
+                carry = (i_node, o_node)
+                for o in doc.all("Pump:ConstantSpeed", "Pump:VariableSpeed"):
+                    if o.name.strip().lower() == n.strip().lower():
+                        doc.remove(o)
+                log.append(("Pump:ConstantSpeed", n, "刪除（之前輸出的一次冰水泵）"))
+                continue
+            if carry and i_node.strip().lower() == carry[1].strip().lower():
+                obj = doc.find_by_name(n, [t])
+                if obj is not None:
+                    _replace_node(doc, obj, i_node, carry[0], "inlet")
+                i_node = carry[0]
+                carry = None
+            new_gs.append((t, n, i_node, o_node))
+        _set_groups(b, new_gs)
+    pipe = next((o for o in doc.all("Pipe:Adiabatic") if o.name.strip().lower() == SECONDARY_PIPE.lower()), None)
+    if pipe is not None:
+        sup_b = next((b for b in doc.all("Branch") if any(n.lower() == SECONDARY_PIPE.lower() for _, n, _, _ in _groups(b))), None)
+        dem_b = next((b for b in doc.all("Branch")
+                      if any(o.strip().lower() == SECONDARY_OUT.lower() for _, _, _, o in _groups(b)[:1])), None)
+        if sup_b is not None and dem_b is not None:
+            dg = _groups(dem_b)
+            pt, pn, p_in, _ = dg[0]
+            pump = doc.find_by_name(pn, PUMP_TYPES)
+            if pump is not None and len(dg) > 1:
+                t1, n1, _, o1 = dg[1]
+                nxt = doc.find_by_name(n1, [t1])
+                if nxt is not None:
+                    _replace_node(doc, nxt, SECONDARY_OUT, p_in, "inlet")
+                _set_groups(dem_b, [(t1, n1, p_in, o1)] + dg[2:])
+                sg = _groups(sup_b)
+                k = next(j for j, g in enumerate(sg) if g[1].lower() == SECONDARY_PIPE.lower())
+                _, _, s_in, s_out = sg[k]
+                doc.set_field(pump, "Inlet Node Name", s_in)
+                doc.set_field(pump, "Outlet Node Name", s_out)
+                sg[k] = (pt, pn, s_in, s_out)
+                _set_groups(sup_b, sg)
+                doc.remove(pipe)
+                log.append((pt, pn, "移回供應端入口（之前輸出的二次冰水泵）"))
+        for lp in doc.all("PlantLoop"):
+            if doc.get_field(lp, "Common Pipe Simulation").strip().lower() == "commonpipe":
+                doc.set_field(lp, "Common Pipe Simulation", "")
+    return log
+
+
+def apply_primary_secondary(doc: IDFDocument, cfg, first: str, secondary_pump: str) -> List[Tuple[str, str, str, str]]:
+    """
+    冰水迴路改成一次／二次泵：
+      PlantLoop：Common Pipe Simulation = CommonPipe（一次側、二次側水量各自決定，中間用共通管平衡）。
+      每台冰機的冰水 Branch：冰機前面加一台定頻一次冰水泵（水量 = 冰機冰水量、揚程照步驟 6），冰機開它才開。
+      建築檔原本在供應端入口的冰水泵：移到需求端入口，當二次冰水泵；供應端入口換成一段管子。
+    回傳 (物件型式, 名稱, 欄位, 新值)。
+    """
+    out: List[Tuple[str, str, str, str]] = []
+    topo = analyze(doc, first)
+    lp = topo.chw_loop
+    if lp is None:
+        return out
+    doc.set_field(lp.obj, "Common Pipe Simulation", "CommonPipe")
+    out.append(("PlantLoop", lp.name, "Common Pipe Simulation", "CommonPipe（一次／二次泵）"))
+    # ---- 二次泵：從供應端入口移到需求端入口
+    pump = doc.find_by_name(secondary_pump, PUMP_TYPES) if secondary_pump else None
+    if pump is not None:
+        sup_b = doc.get("Branch", lp.supply_branches[0]) if lp.supply_branches else None
+        dem_b = doc.get("Branch", lp.demand_branches[0]) if lp.demand_branches else None
+        if sup_b is not None and dem_b is not None and any(n.lower() == pump.name.lower() for _, n, _, _ in _groups(sup_b)):
+            gs = _groups(sup_b)
+            new_gs = []
+            for t, n, i_node, o_node in gs:
+                if n.lower() == pump.name.lower():
+                    for o in doc.all("Pipe:Adiabatic"):
+                        if o.name.lower() == SECONDARY_PIPE.lower():
+                            doc.remove(o)
+                    doc.new_object("Pipe:Adiabatic", {"Name": SECONDARY_PIPE, "Inlet Node Name": i_node, "Outlet Node Name": o_node},
+                                   after=pump, tag="冰機建置系統：冰水泵移到需求端（二次泵）後，供應端入口改成一段管子")
+                    new_gs.append(("Pipe:Adiabatic", SECONDARY_PIPE, i_node, o_node))
+                else:
+                    new_gs.append((t, n, i_node, o_node))
+            _set_groups(sup_b, new_gs)
+            dg = _groups(dem_b)
+            new_node = SECONDARY_OUT
+            t0, n0, i0, o0 = dg[0]
+            first_obj = doc.find_by_name(n0, [t0])
+            if first_obj is not None:
+                _replace_node(doc, first_obj, i0, new_node, "inlet")
+            doc.set_field(pump, "Inlet Node Name", i0)
+            doc.set_field(pump, "Outlet Node Name", new_node)
+            _set_groups(dem_b, [(pump.type, pump.name, i0, new_node), (t0, n0, new_node, o0)] + dg[1:])
+            out.append((pump.type, pump.name, "位置", f"移到需求端 {dem_b.name} 最前面（二次冰水泵）"))
+            out.append(("Pipe:Adiabatic", SECONDARY_PIPE, "整個物件", f"新增，放在供應端 {sup_b.name}（原本冰水泵的位置）"))
+    # ---- 一次泵：每台冰機前面一台
+    for u in cfg.units:
+        name = u.name.strip()
+        ch = doc.find_by_name(name, CHILLER_TYPES)
+        if ch is None:
+            continue
+        for bn in lp.supply_branches:
+            b = doc.get("Branch", bn)
+            gs = _groups(b) if b is not None else []
+            k = next((j for j, g in enumerate(gs) if g[1].lower() == name.lower()), None)
+            if k is None:
+                continue
+            t, n, i_node, o_node = gs[k]
+            pn = primary_pump_name(name)
+            mid = f"{name} 一次冰水泵出口節點"
+            flow = u.user.chw_m3s
+            head_pa = u.chp_head_m * RHO_G
+            power = pump_power_w(flow, u.chp_head_m, cfg.pump_eff)
+            doc.new_object("Pump:ConstantSpeed", {
+                "Name": pn, "Inlet Node Name": i_node, "Outlet Node Name": mid,
+                "Design Flow Rate": round(flow, 6), "Design Pump Head": round(head_pa), "Design Power Consumption": round(power, 1),
+                "Motor Efficiency": 0.9, "Fraction of Motor Inefficiencies to Fluid Stream": 0.0, "Pump Control Type": "Intermittent"},
+                after=ch, tag=f"冰機建置系統：{name} 的一次冰水泵（定頻，冰機開才開）")
+            _replace_node(doc, ch, i_node, mid, "inlet")
+            gs[k:k + 1] = [("Pump:ConstantSpeed", pn, i_node, mid), (t, n, mid, o_node)]
+            _set_groups(b, gs)
+            out.append(("Pump:ConstantSpeed", pn, "整個物件",
+                        f"新增：{u.user.chw_lpm:,.0f} LPM、揚程 {u.chp_head_m:g} m、耗電 {power / 1000:.1f} kW（總效率 {cfg.pump_eff:g}）"))
+            break
+    return out

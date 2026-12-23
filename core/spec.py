@@ -41,7 +41,7 @@ class UserChiller:
     # 模擬時預計會跑到的範圍（拿來檢查範例曲線的有效範圍夠不夠）
     op_tchw_min: float = 6.0
     op_tchw_max: float = 10.0
-    op_tcond_min: float = 18.0
+    op_tcond_min: float = 21.0          # 冷卻水的兩個值由系統自動算（ProjectConfig.sync_cw_op_range）
     op_tcond_max: float = 32.0
     # 選填：原廠提供的最低負載與最低流量
     min_unload_hint: Optional[float] = None
@@ -157,6 +157,20 @@ class ChillerUnit:
     example_name: str = ""
     ranges: CurveRanges = field(default_factory=CurveRanges)
     fields: ChillerFields = field(default_factory=ChillerFields)
+    chp_head_m: float = 10.0       # 這台冰機的一次冰水泵揚程（m）；水量 = 步驟 1 的冰水量。預設：海科館 CHP-D4～D5
+    cwp_head_m: float = 17.2       # 這台冰機的冷卻水泵揚程（m）；水量 = 步驟 1 的冷卻水量。預設：海科館 CWP-D4～D5
+
+
+PUMP_SYSTEMS = {
+    "primary_secondary": "一次／二次泵：每台冰機一台定頻一次冰水泵、一台定頻冷卻水泵，跟著冰機開關；二次冰水泵變頻送到建築",
+    "single": "共用泵浦：冰水迴路、冷卻水迴路各一台泵浦，所有冰機共用",
+}
+RHO_G = 998.0 * 9.81     # 水的密度 × 重力加速度：揚程（m）× 這個 = 壓力（Pa）
+
+
+def pump_power_w(flow_m3s: float, head_m: float, total_eff: float) -> float:
+    """泵浦耗電 = 水量 × 揚程 × ρg ÷ 總效率（泵浦效率 × 馬達效率）。"""
+    return flow_m3s * head_m * RHO_G / max(total_eff, 0.05)
 
 
 DISTRIBUTIONS = ["SequentialUniformPLR", "SequentialLoad", "Optimal", "UniformLoad", "UniformPLR"]
@@ -181,17 +195,30 @@ class Operation:
 
 @dataclass
 class TowerRow:
-    """冷卻水塔設備表的一列（同型號的幾座）。"""
+    """冷卻水塔設備表的一列 = 一座冷卻水塔（跟冰機、泵浦一樣一台一列）。"""
     name: str = ""
-    count: int = 1                   # 座數
+    count: int = 1                   # 座數：一列一座，固定 1（舊設定檔的「同型號幾座」載入時會拆成好幾列）
     flow_lpm: float = 0.0            # 每座設計水量 LPM
     fan_kw: float = 0.0              # 每座風扇耗電合計 kW
     fans: int = 1                    # 每座風扇數（EnergyPlus 的 cell 數）
 
 
 def default_tower_rows() -> List[TowerRow]:
-    """海科館冷卻水塔設備表（CT-D1～D2、CT-D3），當作預設值。"""
-    return [TowerRow("CT-D1~D2", 2, 5920.0, 15.0, 2), TowerRow("CT-D3", 1, 2468.0, 7.5, 1)]
+    """海科館冷卻水塔設備表（CT-D1、CT-D2、CT-D3），當作預設值。"""
+    return [TowerRow("CT-D1", 1, 5920.0, 15.0, 2), TowerRow("CT-D2", 1, 5920.0, 15.0, 2), TowerRow("CT-D3", 1, 2468.0, 7.5, 1)]
+
+
+def split_tower_rows(rows: List["TowerRow"]) -> List["TowerRow"]:
+    """同一列寫好幾座的（舊設定檔）拆成一座一列。"""
+    out = []
+    for r in rows:
+        n = int(r.count or 0)
+        if n <= 1:
+            out.append(TowerRow(r.name, 1, r.flow_lpm, r.fan_kw, r.fans) if n == 1 else r)
+            continue
+        for i in range(n):
+            out.append(TowerRow(f"{r.name}-{i + 1}" if r.name else "", 1, r.flow_lpm, r.fan_kw, r.fans))
+    return [r for r in out if r.count > 0]
 
 
 @dataclass
@@ -222,17 +249,25 @@ class TowerSpec:
         """設計散熱量 = 水量 × 水的比熱 × 進出水溫差。"""
         return self.total_flow_lpm() / 60000 * 995.0 * 4.18 * (self.t_in - self.t_out)
 
+    def cw_op_range(self, max_wetbulb: Optional[float]) -> tuple:
+        """模擬時冷卻水進水溫度的範圍：下限 = 冷卻水出水溫度下限；上限 = 氣象檔最高濕球 + 接近溫度
+        （沒有氣象檔時用設備表的設計濕球）。冷卻水塔出水就是冰機的冷卻水進水。"""
+        wb = self.wetbulb if max_wetbulb is None else max_wetbulb
+        hi = min(max(wb + self.cw_approach, self.cw_min), self.cw_max)
+        return round(self.cw_min, 2), round(hi, 2)
+
     @staticmethod
     def from_dict(d: dict) -> "TowerSpec":
         d = dict(d or {})
         raw = d.pop("rows", None)
-        rows = [TowerRow(**r) for r in raw] if raw is not None else default_tower_rows()
+        rows = split_tower_rows([TowerRow(**r) for r in raw]) if raw is not None else default_tower_rows()
         known = {k: v for k, v in d.items() if k in TowerSpec.__dataclass_fields__}
         return TowerSpec(rows=rows, **known)
 
 
 SEASONS = ["春", "夏", "秋", "冬"]
-GROUPS = {"chiller": "冰機", "chw": "冰水泵（冰水迴路）", "cw": "冷卻水泵與冷卻水塔", "coil": "盤管（空調箱、風機盤管）"}
+GROUPS = {"chiller": "冰機", "chw": "冰水泵（冰水迴路）", "cw": "冷卻水泵與冷卻水塔",
+          "coil": "盤管（空調箱、風機盤管、送風機、末端風箱）"}
 DAYS = {"weekday": "平日", "saturday": "週六", "sunday": "週日假日"}
 
 
@@ -278,6 +313,8 @@ class Schedules:
     chw_wb_min: Optional[float] = None  # None = 用冰機曲線有效範圍的下限
     chw_wb_max: Optional[float] = None  # None = 用冰機曲線有效範圍的上限
     apply_zone: bool = True
+    apply_sat: bool = True              # 空調箱送風溫度由系統設定（固定一個溫度）
+    supply_air_c: float = 12.8          # 空調箱送風溫度；預設 = 海科館空調箱設備表的設計出風乾球溫度
     groups: Dict[str, OperatingSchedule] = field(default_factory=lambda: {
         k: OperatingSchedule(apply=(k != "coil")) for k in GROUPS})
 
@@ -287,7 +324,7 @@ class Schedules:
         for k in ("season_start", "chw_setpoint", "zone_cooling"):
             getattr(s, k).update(d.get(k, {}))
         for k in ("heating", "heating_on_c", "apply_zone", "chw_mode", "chw_fixed_c", "chw_oa_low_c", "chw_sp_at_oa_low",
-                  "chw_oa_high_c", "chw_sp_at_oa_high", "chw_wb_offset", "chw_wb_min", "chw_wb_max"):
+                  "chw_oa_high_c", "chw_sp_at_oa_high", "chw_wb_offset", "chw_wb_min", "chw_wb_max", "apply_sat", "supply_air_c"):
             if k in d:
                 setattr(s, k, d[k])
         if d.get("heating") is False:                       # 舊設定檔：不開暖氣 → 暖氣開啟溫度 5°C
@@ -319,6 +356,15 @@ class ProjectConfig:
     schedules: Schedules = field(default_factory=Schedules)
     design_days: DesignDaySettings = field(default_factory=DesignDaySettings)
     towers: TowerSpec = field(default_factory=TowerSpec)
+    pump_system: str = "primary_secondary"   # primary_secondary / single（見 PUMP_SYSTEMS）
+    pump_eff: float = 0.78                   # 一次泵、冷卻水泵的總效率（設備表沒寫時用 EnergyPlus 預設 78%）
+
+    def sync_cw_op_range(self, max_wetbulb: Optional[float]) -> tuple:
+        """所有冰機的冷卻水進水操作範圍改成依步驟 6 的冷卻水出水溫度控制與氣象檔算出來的值。"""
+        lo, hi = self.towers.cw_op_range(max_wetbulb)
+        for u in self.units:
+            u.user.op_tcond_min, u.user.op_tcond_max = lo, hi
+        return lo, hi
 
     # ---- 目前編輯中的那台冰機（步驟 1～3 用 cfg.user / cfg.fields… 直接存取）
     @property
@@ -428,7 +474,8 @@ class ProjectConfig:
         def unit(x: dict) -> ChillerUnit:
             return ChillerUnit(name=x.get("name", ""), user=UserChiller(**x.get("user", {})),
                                example_name=x.get("example_name", ""), ranges=CurveRanges(**x.get("ranges", {})),
-                               fields=ChillerFields(**x.get("fields", {})))
+                               fields=ChillerFields(**x.get("fields", {})),
+                               chp_head_m=float(x.get("chp_head_m", 10.0)), cwp_head_m=float(x.get("cwp_head_m", 17.2)))
 
         if "units" in d:
             units = [unit(x) for x in d["units"]] or [ChillerUnit()]
@@ -448,6 +495,8 @@ class ProjectConfig:
             schedules=Schedules.from_dict(d.get("schedules", {})),
             design_days=DesignDaySettings(**d.get("design_days", {})),
             towers=TowerSpec.from_dict(d.get("towers", {})),
+            pump_system=d.get("pump_system", "single"),          # 舊的設定檔沒有這一項：維持當時的共用泵浦
+            pump_eff=float(d.get("pump_eff", 0.78)),
         )
 
 
@@ -458,7 +507,7 @@ def preset_lmw200afv() -> UserChiller:
         cooling_type="水冷式", compressor="Centrifugal", unloading="VSD", motor="半密閉",
         cap_kw=703.2, power_kw=110.0,
         chw_return=12.0, chw_supply=7.0, cw_in=30.0, cw_out=35.0,
-        chw_lpm=2000, cw_lpm=2500,
+        chw_lpm=2060, cw_lpm=2468,          # 現場泵浦水量：CHP-D4～D5、CWP-D4～D5（CNS 測試水量是 2000、2500）
         evap_dp_maq=6.5, cond_dp_maq=6.0, evap_fouling=0.018, cond_fouling=0.044,
         control="出水控制",
         iplv=[

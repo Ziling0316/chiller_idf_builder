@@ -226,6 +226,7 @@ def check_inputs_for_topology(topo: Topology):
     pumps, towers, nodes = [], [], []
     if topo.chw_loop:
         pumps += [c.name for c in topo.chw_loop.pumps()]
+        pumps += [c.name for c in topo.chw_loop.demand_pumps()]        # 一次／二次泵：二次冰水泵在需求端
         if topo.chw_loop.setpoint_node:
             nodes.append(topo.chw_loop.setpoint_node)
     if topo.cw_loop:

@@ -6,7 +6,7 @@
 
 流程（左側選單）：
   0 專案設定：EnergyPlus 路徑、建築檔、氣象檔、要替換哪台冰機
-  1 冰機資料：輸入送審資料（步驟一）
+  1 冰機資料：輸入冰機規格（步驟一）
   2 挑選範例冰機：系統排序，使用者勾選
   3 修正曲線：有效範圍 → 冰機欄位（A）→ 系統計算溫度曲線與 EIRFPLR（含圖）→ PLR 欄位（D）
   4 運轉策略：多台冰機的加卸載（負載區間）與負載分配方式
@@ -35,19 +35,19 @@ from core.dataset import COMPRESSOR_ZH, UNLOADING_ZH, load_dataset
 from core.idd import IDD, OBJECTS_USED, find_idd
 from core.idf import IDFDocument
 from core.operation import SCHEMES, Machine, dispatch
-from core.plant_edit import building_problem, merge_towers, other_chillers, remove_other_chillers
+from core.plant_edit import building_problem, merge_towers, other_chillers, remove_other_chillers, undo_primary_secondary
 from core.buildings import LoadCache, compute_load, inspect_building
 from core.weather import design_wetbulb
 from core.designday import weather_design_days
 from core.schedules import chw_valid_range, describe_plan, season_of_month
 from core.pipeline import (build_idf, compute_curves, curve_names, default_fields, default_pumps, sync_fields,
-                           default_ranges, validate_units)
+                           default_ranges, validate_units, effective_pumps)
 from core.selection import Weights, rank_examples
 from core.sim_analysis import analyze as analyze_sim
 from core.sim_analysis import load_timeseries, parse_err
 from core.sim_runner import candidate_eplus_dirs, check_inputs_for_topology, eplus_ok, run_check
 from core.spec import (preset_lmw200afv, DAYS, GROUPS, DayPlan, DISTRIBUTIONS, LPM_TO_M3S, ChillerUnit, Operation, ProjectConfig, Stage, TowerRow,
-                       UserChiller)
+                       UserChiller, PUMP_SYSTEMS, pump_power_w)
 from core.topology import CHILLER_TYPES, PUMP_TYPES, analyze
 
 APP_DIR = Path(__file__).parent
@@ -119,7 +119,9 @@ def get_example(name: str):
 def fresh_doc():
     if not ss.building_text:
         return None
-    return IDFDocument(ss.building_text, get_idd())
+    doc = IDFDocument(ss.building_text, get_idd())
+    undo_primary_secondary(doc)       # 上傳的是系統之前輸出的檔案：先還原一次／二次泵，再照目前的設定重做
+    return doc
 
 
 def working_doc():
@@ -355,6 +357,30 @@ def epw_design_days_cached(path: str, mtime: float):
     return weather_design_days(path)
 
 
+def epw_max_wetbulb():
+    """氣象檔全年最高濕球溫度；沒有氣象檔時回傳 None。"""
+    epw = ss.settings.get("epw", "")
+    if not epw or not Path(epw).exists():
+        return None
+    r = epw_design_wetbulb(epw, Path(epw).stat().st_mtime)
+    return r["max"] if r else None
+
+
+def sync_cw_op_range():
+    """冷卻水進水操作範圍 = 冷卻水出水溫度下限 ～ 氣象檔最高濕球 + 接近溫度（每次重新整理都重算）。"""
+    return cfg.sync_cw_op_range(epw_max_wetbulb())
+
+
+def cw_op_range_text() -> str:
+    tw = cfg.towers
+    wb = epw_max_wetbulb()
+    lo, hi = tw.cw_op_range(wb)
+    src = (f"氣象檔最高濕球 {wb:.1f}°C" if wb is not None
+           else f"還沒有氣象檔，先用步驟 6 冷卻水塔設備表的設計濕球 {tw.wetbulb:g}°C")
+    return (f"冷卻水進水溫度由系統自動算：最低 = 步驟 6 冷卻水出水溫度下限 {lo:g}°C；"
+            f"最高 = {src} + 接近溫度 {tw.cw_approach:g}°C = {hi:g}°C。改步驟 0 的氣象檔或步驟 6 的設定會跟著變。")
+
+
 # ====================================================================== 側邊欄
 with st.sidebar:
     st.markdown("### ❄️ 冰機 IDF 建置系統")
@@ -399,6 +425,8 @@ with st.sidebar:
             st.rerun()
         except Exception as e:  # noqa: BLE001
             st.error(f"設定檔格式錯誤：{e}")
+
+sync_cw_op_range()      # 冷卻水進水操作範圍跟著氣象檔與步驟 6 自動更新（步驟 2、3、7 會用到）
 
 # ====================================================================== 0 專案設定
 if page == PAGES[0]:
@@ -559,7 +587,7 @@ if page == PAGES[0]:
 
 # ====================================================================== 1 冰機資料
 elif page == PAGES[1]:
-    st.header(f"1　冰機資料（送審資料）｜{cfg.unit.name or '未命名'}")
+    st.header(f"1　冰機資料｜{cfg.unit.name or '未命名'}")
     u: UserChiller = cfg.user
 
     st.subheader("冰機型式")
@@ -600,7 +628,11 @@ elif page == PAGES[1]:
     u.cw_lpm = c[1].number_input("冷卻水量 LPM", value=float(u.cw_lpm), min_value=0.0, step=10.0, key=K("cwl"), help=N.STEP1["cw_lpm"])
     c[2].metric("冰水量 m³/s", f"{u.chw_m3s:.5f}")
     c[3].metric("冷卻水量 m³/s", f"{u.cw_m3s:.5f}")
-    st.caption("流量換算：LPM ÷ 1000（公升→立方公尺）÷ 60（分→秒）＝ m³/s。")
+    st.caption("冰水量、冷卻水量請填現場泵浦的水量（泵浦設備表：一次冰水泵、冷卻水泵），不是送審資料的 CNS 測試水量。"
+               "原因：冰機運轉時吃到的是泵浦送來的水量；EnergyPlus 也用這兩個水量當冰機的設計水量，"
+               "跟泵浦、冷卻水塔一致，模擬的水溫差和泵浦耗電才會對。預設值是海科館 CH-D3 的泵浦水量（CHP-D4～D5 2,060 LPM、"
+               "CWP-D4～D5 2,468 LPM）；送審資料的 CNS 測試水量是 2,000 和 2,500 LPM。"
+               "流量換算：LPM ÷ 1000（公升→立方公尺）÷ 60（分→秒）＝ m³/s。")
 
     st.subheader("IPLV 四點（部分負載資料）")
     st.caption(N.STEP1["iplv"])
@@ -641,8 +673,10 @@ elif page == PAGES[1]:
     c = st.columns(4)
     u.op_tchw_min = c[0].number_input("冰水設定 最低 °C", value=float(u.op_tchw_min), step=0.5, key=K("otl"))
     u.op_tchw_max = c[1].number_input("冰水設定 最高 °C", value=float(u.op_tchw_max), step=0.5, key=K("oth"))
-    u.op_tcond_min = c[2].number_input("冷卻水進水 最低 °C", value=float(u.op_tcond_min), step=0.5, key=K("ocl"))
-    u.op_tcond_max = c[3].number_input("冷卻水進水 最高 °C", value=float(u.op_tcond_max), step=0.5, key=K("och"))
+    lo_, hi_ = sync_cw_op_range()
+    c[2].metric("冷卻水進水 最低 °C（自動）", f"{lo_:g}")
+    c[3].metric("冷卻水進水 最高 °C（自動）", f"{hi_:g}")
+    st.caption(cw_op_range_text())
 
     st.subheader("原廠補充資料（選填）")
     c = st.columns(3)
@@ -980,6 +1014,18 @@ elif page == PAGES[5]:
             sch.chw_setpoint[k] = cs_[i].number_input(f"{k}季 °C", min_value=float(lo), max_value=float(hi), value=v, step=0.5,
                                                       key=K(f"chw_{k}"))
 
+    st.subheader("空調箱送風溫度")
+    sch.apply_sat = st.checkbox("由系統設定", value=sch.apply_sat, key=K("sat_apply"), help=N.STEP5["sat_apply"])
+    if sch.apply_sat:
+        sch.supply_air_c = st.columns(4)[0].number_input("送風溫度 °C（全年固定）", min_value=8.0, max_value=20.0,
+                                                         value=float(sch.supply_air_c), step=0.1, format="%.1f", key=K("sat_c"))
+        st.caption(N.STEP5["sat"])
+        chw_hi_ = max(sch.chw_setpoint.values())
+        st.caption(f"例如冰水 {chw_hi_:g}°C 時，盤管出風大約能冷到 {chw_hi_ + 3:g}～{chw_hi_ + 6:g}°C；"
+                   f"冰水 10°C 時大約只能到 13～16°C，做不到 {sch.supply_air_c:g}°C 時實際送風溫度會自然浮高。")
+    else:
+        st.caption("沿用建築檔原本的送風溫度控制。")
+
     st.subheader("室內舒適溫度")
     sch.apply_zone, sch.heating = True, True
     st.caption("建築檔裡所有恆溫器都改用這裡的值。冷氣溫度：室溫高於這個溫度時開冷氣。")
@@ -993,7 +1039,9 @@ elif page == PAGES[5]:
 
     st.subheader("運轉時間")
     st.caption("每一列填開機、關機的整點時間（0～24）。開 0、關 24 是全天；開跟關填一樣是整天不開。"
-               "取消「由系統設定」的列，沿用建築檔原本的設定。")
+               "取消「由系統設定」的列，沿用建築檔原本的設定。"
+               "「盤管」這列同時套用到冰水盤管、風機盤管、空調箱（AirLoopHVAC）、送風機與末端風箱："
+               "送風機和末端風箱也有自己的可用時間表，只改盤管的話，空調箱還是會被建築檔原本比較短的時間擋住。")
     src_key = TK("sched_src")
     if src_key not in ss:
         ss[src_key] = pd.DataFrame([{"設備": GROUPS[g], "由系統設定": sch.groups[g].apply,
@@ -1018,56 +1066,113 @@ elif page == PAGES[5]:
 # ====================================================================== 6 泵浦與冷卻水塔
 elif page == PAGES[6]:
     st.header("6　泵浦與冷卻水塔")
-    st.caption("冰水泵、冷卻水泵目前都用「共用泵浦」：所有冰機共用迴路上的一台泵浦，最大流量預設是所有冰機額定水量的加總。")
     doc = working_doc()
     if doc is None or not cfg.chiller_object:
         st.warning("請先在步驟 0 載入建築檔並選冰機。")
         st.stop()
     topo = analyze(doc, cfg.chiller_object)
-    if not cfg.pumps or any(p.max_flow_m3s == 0 for p in cfg.pumps):
-        cfg.pumps = default_pumps(cfg, doc, topo)
-        bump()
-    all_pumps = [o.name for o in doc.all(*PUMP_TYPES)]
-    tot_lpm = {"chw": cfg.total_chw_m3s() / LPM_TO_M3S, "cw": cfg.total_cw_m3s() / LPM_TO_M3S}
-    if st.button("重新從步驟 1 與建築檔帶入泵浦預設值"):
+    sys_keys = list(PUMP_SYSTEMS)
+    pick_sys = st.radio("泵浦系統", sys_keys, index=sys_keys.index(cfg.pump_system) if cfg.pump_system in sys_keys else 0,
+                        format_func=lambda k: PUMP_SYSTEMS[k], key=K("pump_sys"), help=N.PUMP["system"])
+    if pick_sys != cfg.pump_system:
+        cfg.pump_system = pick_sys
         cfg.pumps = default_pumps(cfg, doc, topo)
         bump()
         st.rerun()
+    ps_mode = cfg.pump_system == "primary_secondary"
+    if not cfg.pumps or any(p.max_flow_m3s == 0 for p in cfg.pumps):
+        cfg.pumps = default_pumps(cfg, doc, topo)
+        bump()
+    if ps_mode:
+        st.caption("一次／二次泵（海科館的接法）：  \n"
+                   "Ø 一次冰水泵、冷卻水泵：每台冰機各一台，定頻，跟著冰機開關。  \n"
+                   "Ø 二次冰水泵：變頻，依建築需要的水量把冰水送出去。  \n"
+                   "Ø 兩邊水量不一樣時，多出來的水從旁通管繞回去。  \n"
+                   "產生 IDF 時系統會自動接好這些泵浦，不用另外設定。")
+        st.subheader("每台冰機的一次冰水泵、冷卻水泵")
+        st.caption("只要填揚程。水量直接用步驟 1 的冰水量、冷卻水量；耗電由系統自動算（水量 × 揚程 × 9.79 ÷ 泵浦總效率），"
+                   "不用填。設備表上的馬達 kW 是額定值，實際耗電通常比較低，所以不直接用。預設揚程是海科館泵浦設備表："
+                   "200RT 用 CHP-D4～D5 10 m、CWP-D4～D5 17.2 m；500RT 是 CHP-D1～D3 12.7 m、CWP-D1～D3 19.1 m。")
+        src_key = TK("unit_pumps_src")
+        if src_key not in ss:
+            ss[src_key] = pd.DataFrame([dict(name=u.name, chw_lpm=u.user.chw_lpm, chp_head_m=u.chp_head_m,
+                                             cw_lpm=u.user.cw_lpm, cwp_head_m=u.cwp_head_m) for u in cfg.units])
+        ed_pumps = st.data_editor(
+            ss[src_key], key=TK("unit_pumps"), width="stretch", num_rows="fixed", disabled=["name", "chw_lpm", "cw_lpm"],
+            column_config={
+                "name": st.column_config.TextColumn("冰機"),
+                "chw_lpm": st.column_config.NumberColumn("冰水量 LPM（步驟 1）", format="%.0f"),
+                "chp_head_m": st.column_config.NumberColumn("一次冰水泵揚程 m", min_value=0.0, format="%.1f"),
+                "cw_lpm": st.column_config.NumberColumn("冷卻水量 LPM（步驟 1）", format="%.0f"),
+                "cwp_head_m": st.column_config.NumberColumn("冷卻水泵揚程 m", min_value=0.0, format="%.1f"),
+            })
+        for u, r in zip(cfg.units, ed_pumps.to_dict("records")):
+            u.chp_head_m = float(r["chp_head_m"]) if pd.notna(r["chp_head_m"]) else 0.0
+            u.cwp_head_m = float(r["cwp_head_m"]) if pd.notna(r["cwp_head_m"]) else 0.0
+        st.caption("耗電（自動算，不用填）")
+        st.dataframe(pd.DataFrame([{
+            "冰機": u.name,
+            "一次冰水泵耗電 kW": round(pump_power_w(u.user.chw_m3s, u.chp_head_m, cfg.pump_eff) / 1000, 2),
+            "冷卻水泵耗電 kW": round(pump_power_w(u.user.cw_m3s, u.cwp_head_m, cfg.pump_eff) / 1000, 2)} for u in cfg.units]),
+            hide_index=True, width="stretch")
+    else:
+        st.caption("冰水泵、冷卻水泵都用「共用泵浦」：所有冰機共用迴路上的一台泵浦，最大流量 = 步驟 1 所有冰機水量的加總。")
+    cfg.pump_eff = st.number_input("泵浦總效率（泵浦效率 × 馬達效率）", value=float(cfg.pump_eff), min_value=0.1, max_value=1.0,
+                                   step=0.01, key=K("pump_eff"), help=N.PUMP["total_eff"])
     cols = st.columns(2)
     for col, ps in zip(cols, cfg.pumps):
-        role = "冰水泵" if ps.role == "chw" else "冷卻水泵"
+        role = ("二次冰水泵" if ps_mode else "冰水泵") if ps.role == "chw" else "冷卻水泵"
         with col:
             st.subheader(role)
-            opts = ["（不修改）"] + all_pumps
-            idx = opts.index(ps.object_name) if ps.object_name in opts else 0
-            pick = st.selectbox("建築檔裡的泵浦", opts, index=idx, key=K(f"{ps.role}_obj"), help=N.PUMP["object"])
-            ps.object_name = "" if pick == "（不修改）" else pick
+            loop_ = topo.chw_loop if ps.role == "chw" else topo.cw_loop
+            found_ = [c.name for c in loop_.pumps()] if loop_ else []
+            ps.object_name = found_[0] if found_ else ""          # 依管路自動找，不讓使用者選
+            loop_name_ = "冰水迴路" if ps.role == "chw" else "冷卻水迴路"
             if not ps.object_name:
+                st.error(f"建築檔的{loop_name_}供應端找不到泵浦，這台泵浦沒辦法設定。請換一個有{loop_name_}泵浦的建築檔。")
                 continue
+            st.markdown(f"**建築檔裡的泵浦**：{ps.object_name}")
+            st.caption(f"系統依管路自動找到{loop_name_}上的泵浦，不用選。" +
+                       ("產生 IDF 時它會移到需求端，變成二次冰水泵。" if ps_mode and ps.role == "chw" else ""))
+            if len(found_) > 1:
+                st.warning(f"{loop_name_}供應端有 {len(found_)} 台泵浦，只會修改 {found_[0]}；"
+                           f"{'、'.join(found_[1:])} 維持建築檔原本的設定。")
             obj = doc.find_by_name(ps.object_name, PUMP_TYPES)
             st.caption(f"目前型式：{obj.type if obj else '?'}")
-            ps.speed = "variable" if st.radio("定頻／變頻", ["變頻（Pump:VariableSpeed）", "定頻（Pump:ConstantSpeed）"],
-                                              index=0 if ps.speed == "variable" else 1, key=K(f"{ps.role}_sp"),
-                                              horizontal=True, help=N.PUMP["speed"]).startswith("變頻") else "constant"
-            if ps.role == "chw":
+            if ps_mode and ps.role == "cw":
+                eff = next(p for p in effective_pumps(cfg) if p.role == "cw")
+                st.caption("這裡沒有要填的：冷卻水泵是每台冰機各一台的定頻泵浦，唯一要填的揚程已經在上面每台冰機的表格填了，"
+                           "其他設定由系統依定頻泵浦的特性決定。")
+                st.markdown(f"- 最大流量 **{eff.max_flow_m3s / LPM_TO_M3S:,.0f} LPM**（各台冷卻水量加總）\n"
+                            f"- 揚程 **{eff.head_m:g} m**（各台依水量加權平均）\n"
+                            f"- 設計耗電 **{eff.power_w / 1000:.1f} kW**（各台冷卻水泵耗電加總）\n"
+                            "- 耗電跟流量成正比（一次方）、最低流量 0、Intermittent")
+                st.caption("為什麼這樣設：EnergyPlus 的冷凝器接在冷卻水迴路的需求端，沒辦法每台冰機各掛一台泵浦，"
+                           "所以合併成一台。開幾台冰機，流量就是那幾台的冷卻水量，耗電約等於那幾台定頻冷卻水泵相加；"
+                           "定頻泵浦不會降轉速，所以不需要耗電曲線和最低流量。")
+                continue
+            if ps_mode:
+                ps.speed = "variable"
+                st.caption("二次冰水泵固定是變頻（Pump:VariableSpeed）。")
+            else:
+                ps.speed = "variable" if st.radio("定頻／變頻", ["變頻（Pump:VariableSpeed）", "定頻（Pump:ConstantSpeed）"],
+                                                  index=0 if ps.speed == "variable" else 1, key=K(f"{ps.role}_sp"),
+                                                  horizontal=True, help=N.PUMP["speed"]).startswith("變頻") else "constant"
+            if ps.role == "chw" and ps_mode:
+                st.caption("所有冰機的 Chiller Flow Mode 設成 ConstantFlow（一次冰水泵定頻，冰機開機時冰水量固定）。"
+                           "最大流量 = 步驟 1 各台冰水量加總；預設揚程 33.4 m 是海科館 SCP-D1～D5。")
+            elif ps.role == "chw":
                 st.caption("所有冰機的 Chiller Flow Mode 會跟著設成 " +
                            ("LeavingSetpointModulated（冰水量跟著負載變）。" if ps.speed == "variable"
                             else "ConstantFlow（冰水量固定）。"))
-            need_lpm = tot_lpm[ps.role]
-            lpm = st.number_input("最大流量 LPM", value=round(float(ps.max_flow_m3s / LPM_TO_M3S), 3), min_value=0.0, step=10.0,
-                                  key=K(f"{ps.role}_flow"), help=N.PUMP["max_flow"])
-            ps.max_flow_m3s = lpm * LPM_TO_M3S
-            st.caption(f"= {ps.max_flow_m3s:.6f} m³/s；所有冰機額定水量加總 {need_lpm:,.0f} LPM")
+            ps.max_flow_m3s = cfg.total_chw_m3s() if ps.role == "chw" else cfg.total_cw_m3s()
+            st.metric("最大流量 LPM（步驟 1 各台加總）", f"{ps.max_flow_m3s / LPM_TO_M3S:,.0f}")
             ps.head_m = st.number_input("揚程 m（公尺水柱）", value=ps.head_m, min_value=0.0, step=1.0,
                                         key=K(f"{ps.role}_head"), help=N.PUMP["head"], placeholder="留空 = EnergyPlus 預設")
-            st.caption(f"目前 = {ps.head_pa:,.0f} Pa" if ps.head_pa else "留空 = EnergyPlus 預設 179352 Pa")
-            auto = st.checkbox("設計耗電 autosize（EnergyPlus 自動算）", value=ps.power_w is None, key=K(f"{ps.role}_pa"),
-                               help=N.PUMP["power"])
-            if auto:
-                ps.power_w = None
-            else:
-                ps.power_w = st.number_input("設計耗電 kW", value=float((ps.power_w or 10000) / 1000), min_value=0.0, step=0.5,
-                                             key=K(f"{ps.role}_pw")) * 1000
+            eff_ps = effective_pumps(cfg)
+            pw = next(p for p in eff_ps if p.role == ps.role).power_w
+            st.caption((f"設計耗電（自動算）= {pw / 1000:.1f} kW" if pw else "設計耗電：沒填揚程，交給 EnergyPlus 自動算") +
+                       "。水量 × 揚程 × 9.79 ÷ 泵浦總效率。")
             c2 = st.columns(2)
             ps.motor_eff = c2[0].number_input("馬達效率", value=float(ps.motor_eff), min_value=0.1, max_value=1.0, step=0.01,
                                               key=K(f"{ps.role}_eff"), help=N.PUMP["eff"])
@@ -1095,7 +1200,7 @@ elif page == PAGES[6]:
     st.subheader("冷卻水塔（照設備表）")
     st.caption("填冷卻水塔設備表。產生 IDF 時，所有冷卻水塔合併成一座變頻冷卻水塔（CoolingTower:VariableSpeed:Merkel）："
                "水量、風扇耗電、風扇數用下表加總，設計濕球、進出水溫度照設備表，冷卻水塔的 UA 由 EnergyPlus 依這組設計條件算出來。"
-               "預設值是海科館的設備表（CT-D1～D2、CT-D3），換案場時改成新案場的設備表。")
+               "預設值是海科館的設備表（CT-D1、CT-D2、CT-D3），換案場時改成新案場的設備表。")
     tw_spec = cfg.towers
     d0 = fresh_doc()
     t0 = analyze(d0, cfg.chiller_object)
@@ -1106,27 +1211,29 @@ elif page == PAGES[6]:
     src_key = TK("tower_src")
     if src_key not in ss:
         ss[src_key] = pd.DataFrame([vars(r) for r in tw_spec.rows],
-                                   columns=["name", "count", "flow_lpm", "fan_kw", "fans"]).astype(
-            {"count": int, "flow_lpm": float, "fan_kw": float, "fans": int})
+                                   columns=["name", "flow_lpm", "fan_kw", "fans"]).astype(
+            {"flow_lpm": float, "fan_kw": float, "fans": int})
+    st.caption("一座冷卻水塔一列（跟冰機、泵浦一樣）。設備表把同型號寫在一起時（例如「CT-D1～D2，2 台」），請拆成兩列。")
     edited = st.data_editor(
         ss[src_key], num_rows="dynamic", key=TK("tower_rows"), width="stretch",
         column_config={
             "name": st.column_config.TextColumn("編號／型號"),
-            "count": st.column_config.NumberColumn("座數", min_value=0, step=1),
-            "flow_lpm": st.column_config.NumberColumn("每座水量 LPM", min_value=0.0, format="%.0f"),
-            "fan_kw": st.column_config.NumberColumn("每座風扇耗電合計 kW", min_value=0.0, format="%.2f"),
-            "fans": st.column_config.NumberColumn("每座風扇數", min_value=1, step=1),
+            "flow_lpm": st.column_config.NumberColumn("水量 LPM", min_value=0.0, format="%.0f"),
+            "fan_kw": st.column_config.NumberColumn("風扇耗電合計 kW", min_value=0.0, format="%.2f"),
+            "fans": st.column_config.NumberColumn("風扇數", min_value=1, step=1),
         })
-    tw_spec.rows = [TowerRow(name=str(r.get("name") or ""), count=int(r["count"] or 0), flow_lpm=float(r["flow_lpm"] or 0),
+    tw_spec.rows = [TowerRow(name=str(r.get("name") or ""), count=1, flow_lpm=float(r["flow_lpm"] or 0),
                              fan_kw=float(r.get("fan_kw") or 0), fans=int(r.get("fans") or 1))
-                    for r in edited.to_dict("records") if pd.notna(r.get("flow_lpm")) and pd.notna(r.get("count"))]
+                    for r in edited.to_dict("records") if pd.notna(r.get("flow_lpm"))]
     c = st.columns(4)
-    tw_spec.t_in = c[0].number_input("設計進水溫度 °C", value=float(tw_spec.t_in), step=0.5, key=K("tw_in"))
-    tw_spec.t_out = c[1].number_input("設計出水溫度 °C", value=float(tw_spec.t_out), step=0.5, key=K("tw_out"))
+    tw_spec.t_in = c[0].number_input("設計進水溫度 °C", value=float(tw_spec.t_in), step=0.5, key=K("tw_in"), help=N.TOWER["t_in"])
+    tw_spec.t_out = c[1].number_input("設計出水溫度 °C", value=float(tw_spec.t_out), step=0.5, key=K("tw_out"), help=N.TOWER["t_out"])
     tw_spec.wetbulb = c[2].number_input("設計外氣濕球溫度 °C", value=float(tw_spec.wetbulb), step=0.1, format="%.1f",
                                         key=K("tw_wb"), help=N.TOWER["wetbulb"])
     tw_spec.min_air_ratio = c[3].number_input("風扇最低風量比例", value=float(tw_spec.min_air_ratio), min_value=0.05, max_value=1.0,
                                               step=0.05, key=K("tw_minair"), help=N.TOWER["min_air"])
+    st.caption("這四個是設備表的「選型條件」：室外濕球 29°C 時，冷卻水塔要能把 37°C 的水冷到 32°C。"
+               "EnergyPlus 用這組條件算出冷卻水塔有多大，不是運轉時的設定；運轉時冷卻水溫度怎麼控制看下面的「冷卻水出水溫度控制」。")
     appr = tw_spec.t_out - tw_spec.wetbulb
     msg = (f"合計 {tw_spec.total_count()} 座、水量 {tw_spec.total_flow_lpm():,.0f} LPM、風扇 {tw_spec.total_cells()} 個共 "
            f"{tw_spec.total_fan_kw():g} kW；接近溫度 = {tw_spec.t_out:g} − {tw_spec.wetbulb:g} = {appr:.1f}°C；"
@@ -1149,6 +1256,8 @@ elif page == PAGES[6]:
                f"濕球 15°C → {max(15 + tw_spec.cw_approach, tw_spec.cw_min):g}°C（被下限擋住）。"
                "寫成冷卻水迴路的 SetpointManager:FollowOutdoorAirTemperature（OutdoorAirWetBulb），"
                "建築檔原本冷卻水迴路的設定溫度控制會被取代。冷卻水塔做不到時（太熱），出水溫度會比設定高。")
+    sync_cw_op_range()
+    st.caption("檢查曲線有效範圍用的冷卻水進水溫度範圍（步驟 1 的操作範圍）也跟著這裡算：" + cw_op_range_text())
 
     st.subheader("建築檔一致性")
     cfg.fixes.fix_loop_max_flow = st.checkbox("迴路最大流量小於泵浦流量時，自動調整成泵浦流量（建議）",
@@ -1291,9 +1400,11 @@ elif page == PAGES[8]:
                 objs.append(doc.find_by_name(n, ["Curve:Biquadratic", "Curve:Quadratic", "Curve:Cubic", "Table:Lookup"]))
         objs += [o for o in doc.all("PlantEquipmentOperation:CoolingLoad", "PlantEquipmentList",
                                     "AvailabilityManager:LowTemperatureTurnOff", "SetpointManager:FollowOutdoorAirTemperature",
-                                    "CoolingTower:VariableSpeed:Merkel")
-                 if o.name.startswith("冰機建置系統") or o.type.lower() == "coolingtower:variablespeed:merkel"]
-        for p in cfg.pumps:
+                                    "CoolingTower:VariableSpeed:Merkel", "Pump:ConstantSpeed", "Pipe:Adiabatic",
+                                    "SetpointManager:Scheduled")
+                 if o.name.startswith("冰機建置系統") or o.type.lower() == "coolingtower:variablespeed:merkel"
+                 or (o.tag or "").startswith("冰機建置系統：空調箱送風溫度")]
+        for p in effective_pumps(cfg):
             if p.object_name:
                 objs.append(doc.find_by_name(p.object_name, PUMP_TYPES))
         st.code("\n".join(doc.format_object(o) for o in objs if o is not None), language="text")

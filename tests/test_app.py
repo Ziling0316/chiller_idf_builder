@@ -89,6 +89,13 @@ def test_walkthrough():
     at.run()
     _ok(at, "page1-filled")
     assert at.session_state["cfg"].units[0].user.cap_kw == 703.2
+    # 操作範圍：冰水自己填；冷卻水自動 = 下限 21 ～ 氣象檔最高濕球 27.9 + 3
+    labels = [n.label for n in at.number_input]
+    assert "冰水設定 最低 °C" in labels and "冰水設定 最高 °C" in labels
+    assert not [l for l in labels if l.startswith("冷卻水進水 最")]
+    u0 = at.session_state["cfg"].units[0].user
+    assert (u0.op_tcond_min, u0.op_tcond_max) == (21.0, 30.9)
+    assert any(m.label == "冷卻水進水 最高 °C（自動）" and m.value == "30.9" for m in at.metric)
     # 馬達選開放式才出現排熱比例（0～1）
     assert not [n for n in at.number_input if n.label.startswith("壓縮機耗電排進冷卻水的比例")]
     [x for x in at.selectbox if x.label == "馬達型式"][0].set_value("開放式").run()
@@ -185,6 +192,13 @@ def test_walkthrough():
     # 5 排程與溫度：冰水出水溫度的輸入框限制在曲線有效範圍內
     at.sidebar.radio[0].set_value(PAGES[5]).run()
     _ok(at, "page5-sched")
+    assert any(h.value == "空調箱送風溫度" for h in at.subheader)
+    sat_in = [n for n in at.number_input if n.label == "送風溫度 °C（全年固定）"]
+    assert sat_in and sat_in[0].value == 12.8
+    sat_in[0].set_value(13.0).run()
+    assert at.session_state["cfg"].schedules.supply_air_c == 13.0
+    assert any("盤管（空調箱、風機盤管、送風機、末端風箱）" in str(df) for df in [at.session_state[k] for k in at.session_state
+                                                                if isinstance(k, str) and k.startswith("tbl_sched_src")])
     lo_ = max(u.ranges.tchw_min for u in at.session_state["cfg"].units)
     hi_ = min(u.ranges.tchw_max for u in at.session_state["cfg"].units)
     assert not [c for c in at.checkbox if "由系統設定冰水出水溫度" in c.label]     # 一律由系統設定
@@ -200,9 +214,24 @@ def test_walkthrough():
     at.sidebar.radio[0].set_value(PAGES[6]).run()
     _ok(at, "page6-pumps")
     pumps = at.session_state["cfg"].pumps
-    assert pumps and round(pumps[0].max_flow_m3s * 60000) == 4000      # 兩台 2000 LPM 加總
+    assert pumps and round(pumps[0].max_flow_m3s * 60000) == 4120      # 兩台 2060 LPM（現場泵浦水量）加總
+    cfg_ = at.session_state["cfg"]
+    assert cfg_.pump_system == "primary_secondary" and pumps[0].head_m == 33.4          # 預設一次／二次泵、二次泵揚程 = 海科館 SCP
+    assert [r for r in at.radio if r.label == "泵浦系統"]
+    assert any(h.value == "每台冰機的一次冰水泵、冷卻水泵" for h in at.subheader)
+    assert any(h.value == "二次冰水泵" for h in at.subheader)
+    assert all(u.chp_head_m == 10.0 and u.cwp_head_m == 17.2 for u in cfg_.units)
+    assert not [b for b in at.button if "帶入泵浦預設值" in b.label]                      # 水量直接用步驟 1，不用按鈕
+    assert not [n for n in at.number_input if n.label in ("最大流量 LPM", "設計耗電 kW")]   # 水量、耗電都自動
+    assert any(m.label == "最大流量 LPM（步驟 1 各台加總）" and m.value == "4,120" for m in at.metric)
+    assert not [x for x in at.selectbox if x.label == "建築檔裡的泵浦"]                    # 泵浦依管路自動找，不用選
+    assert any("**建築檔裡的泵浦**：Circ Pump" in m.value for m in at.markdown)
+    assert any("**建築檔裡的泵浦**：Cond Circ Pump" in m.value for m in at.markdown)
+    assert any("這裡沒有要填的" in c.value for c in at.caption)
+    assert [p.object_name for p in cfg_.pumps] == ["Circ Pump", "Cond Circ Pump"]
     tw_ = at.session_state["cfg"].towers                                # 冷卻水塔設備表預設 = 海科館
     assert tw_.total_flow_lpm() == 14308 and tw_.total_fan_kw() == 37.5 and tw_.wetbulb == 29
+    assert [r.name for r in tw_.rows] == ["CT-D1", "CT-D2", "CT-D3"] and all(r.count == 1 for r in tw_.rows)   # 一座一列
     assert any(h.value == "冷卻水出水溫度控制" for h in at.subheader)
     [n for n in at.number_input if n.label == "設計外氣濕球溫度 °C"][0].set_value(28.0).run()
     [n for n in at.number_input if n.label == "下限 °C"][0].set_value(22.0).run()
