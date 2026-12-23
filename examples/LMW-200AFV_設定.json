@@ -1,0 +1,135 @@
+{
+  "chiller_object": "Big Chiller",
+  "example_name": "ElectricEIRChiller Carrier 19XR 1407kW/6.04COP/VSD",
+  "user": {
+    "model_name": "中興電工 LMW-200AFV",
+    "cooling_type": "水冷式",
+    "compressor": "Centrifugal",
+    "unloading": "VSD",
+    "motor": "半密閉",
+    "cap_kw": 703.2,
+    "power_kw": 110.0,
+    "chw_return": 12.0,
+    "chw_supply": 7.0,
+    "cw_in": 30.0,
+    "cw_out": 35.0,
+    "chw_lpm": 2000,
+    "cw_lpm": 2500,
+    "evap_dp_maq": 6.5,
+    "cond_dp_maq": 6.0,
+    "evap_fouling": 0.018,
+    "cond_fouling": 0.044,
+    "control": "出水控制",
+    "iplv": [
+      {
+        "label": "A（100%）",
+        "load_pct": 100.0,
+        "cap_kw": 703.2,
+        "power_kw": 110.0,
+        "tchw": 7.0,
+        "tcond": 30.0
+      },
+      {
+        "label": "B（75%）",
+        "load_pct": 75.1,
+        "cap_kw": 528.13,
+        "power_kw": 62.53,
+        "tchw": 7.0,
+        "tcond": 24.0
+      },
+      {
+        "label": "C（50%）",
+        "load_pct": 50.11,
+        "cap_kw": 352.38,
+        "power_kw": 30.24,
+        "tchw": 7.0,
+        "tcond": 19.0
+      },
+      {
+        "label": "D（25%）",
+        "load_pct": 23.93,
+        "cap_kw": 168.27,
+        "power_kw": 17.41,
+        "tchw": 7.0,
+        "tcond": 19.0
+      }
+    ],
+    "op_tchw_min": 6.0,
+    "op_tchw_max": 10.0,
+    "op_tcond_min": 18.0,
+    "op_tcond_max": 32.0,
+    "min_unload_hint": null,
+    "min_chw_flow_frac": null,
+    "min_cw_flow_frac": null,
+    "note": "送審資料 p.1、p.2（壓降、污垢）、p.3（IPLV）；IPLV 測試水溫依 CNS 12575 表 4（p.34）"
+  },
+  "ranges": {
+    "tchw_min": 4.44,
+    "tchw_max": 10.0,
+    "tcond_min": 12.78,
+    "tcond_max": 32.22
+  },
+  "fields": {
+    "ref_cap_w": 703200.0,
+    "ref_cop": 6.3927,
+    "ref_tchw": 7.0,
+    "ref_tcond": 30.0,
+    "chw_flow_m3s": 0.033333,
+    "cw_flow_m3s": 0.041667,
+    "frac_to_condenser": 1.0,
+    "chw_lower_limit": 2.0,
+    "flow_mode": "LeavingSetpointModulated",
+    "min_plr": 0.2,
+    "max_plr": 1.0,
+    "opt_plr": 1.0,
+    "min_unload": 0.2,
+    "eirfplr_degree": 2,
+    "force_full_load": true,
+    "eirfplr_xmin": null,
+    "eirfplr_xmax": 1.0
+  },
+  "pumps": [
+    {
+      "role": "chw",
+      "object_name": "Circ Pump",
+      "speed": "variable",
+      "max_flow_m3s": 0.03333333333333333,
+      "head_m": 30.5915,
+      "power_w": null,
+      "motor_eff": 0.87,
+      "frac_to_fluid": 0.0,
+      "control_type": "Intermittent",
+      "curve_order": "cubic",
+      "custom_coeffs": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "min_flow_frac": 0.0
+    },
+    {
+      "role": "cw",
+      "object_name": "Cond Circ Pump",
+      "speed": "variable",
+      "max_flow_m3s": 0.04166666666666667,
+      "head_m": 30.5915,
+      "power_w": null,
+      "motor_eff": 0.87,
+      "frac_to_fluid": 0.0,
+      "control_type": "Intermittent",
+      "curve_order": "cubic",
+      "custom_coeffs": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "min_flow_frac": 0.0
+    }
+  ],
+  "fixes": {
+    "fix_loop_max_flow": true,
+    "scale_cooling_tower": false
+  }
+}

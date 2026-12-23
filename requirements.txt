@@ -1,0 +1,10 @@
+# 圖形介面與計算用的 Python 套件
+streamlit>=1.40
+plotly>=5.20
+pandas>=2.0
+numpy>=1.24
+
+# 注意：EnergyPlus 本體不能用 pip 安裝（PyPI 上沒有 energyplus / pyenergyplus 套件）。
+# 請到 EnergyPlus 官方網站下載安裝程式安裝（9.4 以後的版本）。
+# 安裝後的資料夾裡會有 pyenergyplus（Python API）與 Energy+.idd，
+# 在系統「0 專案設定」填入安裝目錄，或設定環境變數 ENERGYPLUS_DIR 即可，不需要另外 pip 安裝。

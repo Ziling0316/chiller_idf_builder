@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# 執行時產生的快取（上傳的氣象檔、building_loads.json）
+.cache/
+
+# 系統與環境
+.DS_Store
+.env
+.env.*

@@ -1,0 +1,606 @@
+"""
+用中興電工 LMW-200AFV 的送審資料測試整個流程。
+執行：python -m pytest tests -q   （或 python tests/test_pipeline.py）
+"""
+import copy
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from core.checks import (check_curves, check_inputs, check_operation, check_pumps_and_building,  # noqa: E402
+                         check_schedules, summarize)
+from core.curves import fit_eirfplr, reproduce_iplv  # noqa: E402
+from core.dataset import load_dataset  # noqa: E402
+from core.idd import IDD, OBJECTS_USED  # noqa: E402
+from core.idf import IDFDocument, as_float, is_auto  # noqa: E402
+from core.pipeline import build_idf, compute_curves, default_fields, default_pumps, default_ranges, sync_fields  # noqa: E402
+from core.selection import rank_examples  # noqa: E402
+from core.sim_analysis import analyze as analyze_sim, load_timeseries, parse_err  # noqa: E402
+from core.sim_runner import check_inputs_for_topology, run_check  # noqa: E402
+from core.operation import Machine, distribute  # noqa: E402
+from core.weather import design_wetbulb, wetbulb  # noqa: E402
+from core.spec import (ChillerUnit, DayPlan, ProjectConfig, Stage, TowerRow, UserChiller,  # noqa: E402
+                       preset_lmw200afv)
+from core.plant_edit import other_chillers  # noqa: E402
+from core.topology import analyze  # noqa: E402
+
+IDD_ = IDD.load(ROOT / "data" / "Energy+.idd", OBJECTS_USED)
+EXAMPLES = load_dataset(ROOT / "data" / "Chillers.idf", IDD_)
+BUILDING = ROOT / "data" / "ElectricEIRChiller_example.idf"
+CARRIER = "ElectricEIRChiller Carrier 19XR 1407kW/6.04COP/VSD"
+
+
+def _cfg(name="Big Chiller"):
+    cfg = ProjectConfig(chiller_object=name, units=[ChillerUnit(name=name, user=preset_lmw200afv(), example_name=CARRIER)])
+    ex = next(e for e in EXAMPLES if e.name == CARRIER)
+    default_fields(cfg, ex)
+    default_ranges(cfg, ex)
+    return cfg, ex
+
+
+def _two_chillers():
+    """200AFV ＋ 500AFV（500AFV 的 IPLV 沒有填，部分負載曲線沿用範例形狀）。"""
+    cfg, ex = _cfg()
+    cfg.units[0].name = "LMW-200AFV"
+    u2 = ChillerUnit(name="LMW-500AFV", example_name=CARRIER,
+                     user=UserChiller(model_name="中興電工 LMW-500AFV", cap_kw=1758, power_kw=247.6, chw_lpm=5000, cw_lpm=6250,
+                                      evap_dp_maq=7.5, cond_dp_maq=8))
+    default_fields(u2, ex)
+    default_ranges(u2, ex)
+    cfg.units.append(u2)
+    return cfg, ex
+
+
+def test_roundtrip():
+    for p in (BUILDING, ROOT / "data" / "Chillers.idf"):
+        t = p.read_text(encoding="utf-8", errors="ignore")
+        assert IDFDocument(t, IDD_).render() == t
+
+
+def test_dataset_and_ranking():
+    assert len(EXAMPLES) == 162
+    assert sum(1 for e in EXAMPLES if e.compressor == "Centrifugal" and e.unloading == "VSD") == 39
+    df = rank_examples(preset_lmw200afv(), EXAMPLES)
+    assert df.iloc[0]["範例冰機"] == CARRIER
+    assert set(df["容量調節"]) == {"變頻（VSD）"}
+
+
+def test_renormalize_and_fit():
+    cfg, ex = _cfg()
+    cfg.fields.force_full_load = False             # 舊設定檔的值會被系統的固定做法蓋掉
+    cfg.fields.eirfplr_degree = 2
+    cs = compute_curves(cfg, ex)
+    assert cfg.fields.force_full_load is True and cfg.fields.eirfplr_xmax == 1.0
+    assert abs(cs.capft.value_at_ref - 0.98196) < 1e-5
+    assert abs(cs.eirft.value_at_ref - 1.02102) < 1e-5
+    # 4 點 IPLV、三次式形狀合理 → 自動用三次式，四點都重現
+    assert cfg.fields.eirfplr_degree == 3 and len(cs.eirfplr_curve.coeffs) == 4
+    assert abs(cs.eirfplr_curve.eval(1.0) - 1) < 1e-12
+    errs = [abs(r["err_pct"]) for r in reproduce_iplv(cs.model, cfg.user.iplv_points())]
+    assert max(errs) < 0.05, errs
+    # 二次式（手動呼叫）只有 3 個係數，誤差比較大
+    q = fit_eirfplr(cfg.user.iplv_points(), cfg.user.cap_kw, cfg.user.power_kw, cs.capft.curve_after, cs.eirft.curve_after,
+                    degree=2, force_full_load=False, name="q")
+    assert [round(c, 4) for c in q.curve.coeffs] == [0.0604, 0.3882, 0.5568]
+    # 三次式形狀不合理時改用二次式
+    from core.pipeline import _reasonable_eirfplr
+    from core.curves import Curve
+    bad = Curve("bad", "cubic", [0.5, -1.5, 2.0, 0.0], xmin=0.2, xmax=1.0)
+    assert not _reasonable_eirfplr(bad)
+    assert _reasonable_eirfplr(cs.eirfplr_curve)
+    # 最高負載比例固定 1；最佳負載比例 = 額定水溫下 COP 最高的負載比例（介於最低卸載比例和 1 之間）
+    f = cfg.fields
+    assert f.max_plr == 1.0 and f.min_unload <= f.opt_plr <= 1.0 and f.opt_plr == 0.34
+    # 新冰機預設帶入中興電工 LMW-200AFV 送審資料
+    from core.spec import ChillerUnit
+    assert ChillerUnit().user.cap_kw == 703.2 and len(ChillerUnit().user.iplv) == 4
+
+
+def test_build_and_checks():
+    cfg, ex = _cfg()
+    doc = IDFDocument.load(BUILDING, IDD_)
+    topo = analyze(doc, "Big Chiller")
+    cfg.pumps = default_pumps(cfg, doc, topo)
+    cfg.pumps[1].speed = "constant"
+    cs = compute_curves(cfg, ex)
+    changes = build_idf(doc, cfg, EXAMPLES)
+    assert changes
+    text = doc.render()
+    d2 = IDFDocument(text, IDD_)
+    ch = d2.get("Chiller:Electric:EIR", "Big Chiller")
+    assert as_float(d2.get_field(ch, "Reference Capacity")) == 703200
+    assert d2.get_field(ch, "Cooling Capacity Function of Temperature Curve Name") == "Big Chiller CAPFT"
+    assert d2.get("Curve:Biquadratic", "Big Chiller CAPFT") is not None
+    assert d2.get("Curve:Biquadratic", "ChillerCentCapFT") is None          # 舊曲線已沒人用，刪掉
+    assert d2.get("Chiller:ConstantCOP", "Little Chiller") is None           # 冰水迴路只留範本冰機
+    assert d2.get("Pump:ConstantSpeed", "Cond Circ Pump") is not None        # 型式轉換
+    br = [b for b in d2.all("Branch") if "Cond Circ Pump" in b.fields]
+    assert br and "Pump:ConstantSpeed" in br[0].fields                       # Branch 參照同步更新
+    pump = d2.get("Pump:VariableSpeed", "Circ Pump")
+    assert [as_float(d2.get_field(pump, f"Coefficient {i} of the Part Load Performance Curve")) for i in range(1, 5)] == [0, 0, 0, 1]
+    # 冰機欄位跟著步驟 1 與冰水泵：冰水泵變頻 → LeavingSetpointModulated；半密閉 → 排熱比例 1
+    assert d2.get_field(ch, "Chiller Flow Mode") == "LeavingSetpointModulated"
+    assert as_float(d2.get_field(ch, "Fraction of Compressor Electric Consumption Rejected by Condenser")) == 1.0
+    checks = check_inputs(cfg) + check_curves(cfg, cs, ex) + check_operation(cfg) + \
+        check_pumps_and_building(cfg, d2, analyze(d2, "Big Chiller"))
+    s = summarize(checks)
+    # 內附範例建築是開發版 27.1，跟內附 IDD 同版本 → 版本檢查通過
+    assert not [c for c in checks if c.level == "fail"], [c for c in checks if c.level == "fail"]
+    assert s["pass"] > 10
+
+
+def test_fields_follow_step1_and_pump():
+    """步驟三不顯示額定欄位：一律跟步驟 1 同步；Chiller Flow Mode 跟著冰水泵定頻／變頻。"""
+    cfg, ex = _cfg()
+    doc = IDFDocument.load(BUILDING, IDD_)
+    cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+    chw = [p for p in cfg.pumps if p.role == "chw"][0]
+    chw.speed = "constant"
+    cfg.user.motor = "開放式"
+    cfg.user.heat_to_condenser = 0.93
+    cfg.user.cap_kw = 800.0                     # 步驟 1 改了，沒按任何按鈕也要同步
+    build_idf(doc, cfg, EXAMPLES)
+    d2 = IDFDocument(doc.render(), IDD_)
+    ch = d2.get("Chiller:Electric:EIR", "Big Chiller")
+    assert d2.get_field(ch, "Chiller Flow Mode") == "ConstantFlow"
+    assert as_float(d2.get_field(ch, "Fraction of Compressor Electric Consumption Rejected by Condenser")) == 0.93
+    assert as_float(d2.get_field(ch, "Reference Capacity")) == 800000
+    assert as_float(d2.get_field(ch, "Leaving Chilled Water Lower Temperature Limit")) == 2.0
+    cfg.user.motor = "全密閉"
+    sync_fields(cfg.unit)
+    assert cfg.fields.frac_to_condenser == 1.0
+
+
+def test_convert_chiller_type():
+    """建築檔的冰機不是 EIR（例如 Chiller:ConstantCOP）時，要換成 EIR 並更新參照。"""
+    cfg, ex = _cfg("Little Chiller")
+    doc = IDFDocument.load(BUILDING, IDD_)
+    cfg.pumps = []
+    build_idf(doc, cfg, EXAMPLES)
+    d2 = IDFDocument(doc.render(), IDD_)
+    assert d2.get("Chiller:Electric:EIR", "Little Chiller") is not None
+    assert d2.get("Chiller:ConstantCOP", "Little Chiller") is None
+    refs = [o for o in d2.all() if "Little Chiller" in o.fields and "Chiller:ConstantCOP" in o.fields]
+    assert not refs
+    # Big Chiller 被移除：原本只開 Big Chiller 的運轉清單改開 Little Chiller（型式也跟著換成 EIR）
+    el = d2.get("PlantEquipmentList", "Electric Only")
+    assert el.fields[1:3] == ["Chiller:Electric:EIR", "Little Chiller"], el.fields
+    assert d2.get("Chiller:Electric:EIR", "Big Chiller") is None
+    assert d2.get("PlantEquipmentList", "冰機建置系統 冰機清單 1").fields[1:] == ["Chiller:Electric:EIR", "Little Chiller"]
+
+
+def test_multi_chiller_build():
+    """兩台冰機：範本冰機改名、複製出第二台、只留一座冷卻水塔並 autosize、運轉策略兩個區間。"""
+    cfg, ex = _two_chillers()
+    cfg.operation.use_stages = True
+    cfg.operation.stages = [Stage(600, ["LMW-200AFV"]), Stage(None, ["LMW-500AFV", "LMW-200AFV"])]
+    cfg.operation.distribution = "SequentialUniformPLR"
+    doc = IDFDocument.load(BUILDING, IDD_)
+    assert other_chillers(doc, "Big Chiller") == [("Chiller:ConstantCOP", "Little Chiller")]
+    cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+    assert [round(p.max_flow_m3s * 60000) for p in cfg.pumps] == [7000, 8750]       # 共用泵浦 = 水量加總
+    changes = build_idf(doc, cfg, EXAMPLES)
+    d2 = IDFDocument(doc.render(), IDD_)
+    topo = analyze(d2, "LMW-200AFV")
+    on_loop = sorted(c.name for c in topo.chw_loop.supply_components if c.type.lower().startswith("chiller"))
+    assert on_loop == ["LMW-200AFV", "LMW-500AFV"]
+    assert analyze(d2, "LMW-500AFV").cw_loop.name == topo.cw_loop.name               # 第二台的冷凝器也接上冷卻水迴路
+    assert as_float(d2.get_field(d2.get("Chiller:Electric:EIR", "LMW-500AFV"), "Reference Capacity")) == 1758000
+    assert d2.get("Curve:Biquadratic", "LMW-500AFV CAPFT") is not None
+    assert not [o for o in d2.all() if any(v.lower() in ("little chiller", "big chiller") for v in o.fields)]
+    # Branch 與 BranchList / Splitter / Mixer 一致
+    branches = {b.name.lower() for b in d2.all("Branch")}
+    for o in d2.all("BranchList", "Connector:Splitter", "Connector:Mixer"):
+        for v in o.fields[1:]:
+            assert not v or v.lower() in branches, (o.type, o.name, v)
+    assert sum("LMW-500AFV Chilled Water Branch" in o.fields for o in d2.all("BranchList", "Connector:Splitter", "Connector:Mixer")) == 3
+    # 冷卻水塔一座、照設備表（變頻 Merkel）、Sizing:Plant 跟設備表一致
+    towers = topo.cw_loop.towers()
+    assert len(towers) == 1 and towers[0].type == "CoolingTower:VariableSpeed:Merkel"
+    tw = d2.find_by_name(towers[0].name, [towers[0].type])
+    assert round(as_float(d2.get_field(tw, "Design Water Flow Rate")) * 60000) == 14308
+    assert as_float(d2.get_field(tw, "Design Fan Power")) == 37500
+    assert as_float(d2.get_field(tw, "Number of Cells")) == 5
+    assert as_float(d2.get_field(tw, "Design Inlet Air Wet-Bulb Temperature")) == 29
+    assert as_float(d2.get_field(tw, "Design Approach Temperature")) == 3
+    assert as_float(d2.get_field(tw, "Design Range Temperature")) == 5
+    assert is_auto(d2.get_field(tw, "Design Air Flow Rate U-Factor Times Area Value"))
+    for fn in ("Fan Power Modifier Function of Air Flow Rate Ratio Curve Name",
+               "U-Factor Times Area Modifier Function of Water Flow Ratio Curve Name"):
+        assert d2.find_by_name(d2.get_field(tw, fn), ["Curve:Cubic", "Curve:Quadratic", "Curve:Linear"]) is not None
+    assert not [o for o in d2.all() if "Big Tower" in o.fields[1:] and "CoolingTower:SingleSpeed" in o.fields]   # Branch 型式也換了
+    # 建築檔沒有冷卻水迴路的 Sizing:Plant：不新增、也不強制開 plant sizing（冷卻水塔用自己的設計條件算 UA）；
+    # 以前會新增 Sizing:Plant，有些建築檔（例如 EnergyPlus 範例）會因此出現 MyPlantSizingIndex 的 Severe
+    assert not [o for o in d2.all("Sizing:Plant") if d2.get_field(o, "Plant or Condenser Loop Name") == topo.cw_loop.name]
+    assert d2.get_field(d2.all("SimulationControl")[0], "Do Plant Sizing Calculation") == "No"
+    # 冷卻水出水溫度：跟著濕球 + 3°C，不低於 21°C，冷卻水迴路設定點上只有這一個 SetpointManager
+    node = d2.get_field(topo.cw_loop.obj, "Condenser Loop Temperature Setpoint Node Name").lower()
+    spms = [o for o in d2.all() if o.type.lower().startswith("setpointmanager:") and o.fields[-1].lower() == node]
+    assert len(spms) == 1 and spms[0].type == "SetpointManager:FollowOutdoorAirTemperature"
+    assert d2.get_field(spms[0], "Reference Temperature Type") == "OutdoorAirWetBulb"
+    assert as_float(d2.get_field(spms[0], "Offset Temperature Difference")) == 3
+    assert as_float(d2.get_field(spms[0], "Minimum Setpoint Temperature")) == 21
+    # 外氣低溫停機：排在冰水迴路可用性清單最前面
+    lst = d2.get("AvailabilityManagerAssignmentList", d2.get_field(topo.chw_loop.obj, "Availability Manager List Name"))
+    assert lst.fields[1:3] == ["AvailabilityManager:LowTemperatureTurnOff", "冰機建置系統 外氣低溫停機"]
+    lt = d2.get("AvailabilityManager:LowTemperatureTurnOff", "冰機建置系統 外氣低溫停機")
+    assert as_float(lt.fields[2]) == 12.7 and d2.get("OutdoorAir:Node", lt.fields[1]) is not None
+    # 運轉策略
+    op = d2.get("PlantEquipmentOperation:CoolingLoad", "冰機建置系統 冰機運轉策略")
+    assert op.fields[1:] == ["0", "600000", "冰機建置系統 冰機清單 1", "600000", "1000000000", "冰機建置系統 冰機清單 2"]
+    assert d2.get("PlantEquipmentList", "冰機建置系統 冰機清單 2").fields[1:] == [
+        "Chiller:Electric:EIR", "LMW-500AFV", "Chiller:Electric:EIR", "LMW-200AFV"]
+    assert d2.get_field(topo.chw_loop.obj, "Load Distribution Scheme") == "SequentialUniformPLR"
+    so = [o for o in d2.all("PlantEquipmentOperationSchemes") if o.name == d2.get_field(topo.chw_loop.obj, "Plant Equipment Operation Scheme Name")]
+    assert so[0].fields[1:] == ["PlantEquipmentOperation:CoolingLoad", "冰機建置系統 冰機運轉策略", "冰機建置系統 運轉時間 冰機"]
+    assert any(c.new == "刪除" and c.object_name == "Little Chiller" for c in changes)
+    checks = check_operation(cfg) + check_pumps_and_building(cfg, d2, topo)
+    assert not [c for c in checks if c.level == "fail"], [c for c in checks if c.level == "fail"]
+    tw_checks = {c.item: c for c in checks if c.group == "冷卻水塔"}
+    assert tw_checks["設計條件"].level == "pass" and "接近溫度 3°C" in tw_checks["設計條件"].detail
+    assert tw_checks["冷卻水出水溫度控制"].level == "pass"
+    # 設計濕球比出水溫度高：EnergyPlus 算不出冷卻水塔大小，檢查要擋下來
+    cfg.towers.wetbulb = 33
+    bad = [c for c in check_pumps_and_building(cfg, d2, topo) if c.group == "冷卻水塔" and c.item == "設計條件"]
+    assert bad and bad[0].level == "fail"
+
+
+CHICAGO_DESIGN = ("DESIGN CONDITIONS,1,Climate Design Data 2009 ASHRAE Handbook,,Heating,1,-20,-16.6,-25.7,0.4,-19.2,-22.1,0.5,"
+                  "-15.7,12.4,-3.5,11.4,-3.2,4.9,270,Cooling,7,10.5,33.3,23.7,31.6,23,30.1,22.1,25.5,31.2,24.5,29.6,23.5,28.1,"
+                  "5.2,230,23.8,19.2,28.9,22.9,18,27.7,21.9,17,26.5,79.2,31.4,75.1,29.6,70.9,28.2,617,Extremes,11.1,9.4,8.6\n")
+
+
+def _full_epw(path, hot=33.0, cold=8.0, design=""):
+    """有完整欄位的假 EPW（全年 8760 小時）：夏天白天最熱 hot°C，冬天最冷 cold°C；design 是第二行（ASHRAE 設計條件）。"""
+    import datetime
+    import math
+    rows = ["LOCATION,Keelung,-,TWN,TMYx,466940,25.13,121.73,8.0,26.7\n", design or "DESIGN CONDITIONS,0\n"] + ["x\n"] * 6
+    for doy in range(365):
+        d = datetime.date(2023, 1, 1) + datetime.timedelta(days=doy)
+        season = (1 - math.cos(2 * math.pi * (doy - 15) / 365)) / 2          # 0 冬 → 1 夏
+        for h in range(1, 25):
+            day = (1 - math.cos(2 * math.pi * (h - 5) / 24)) / 2
+            db = cold + (hot - cold) * season - 4 + 6 * day
+            dp = db - 4
+            x = ["2017", str(d.month), str(d.day), str(h), "60", "x", f"{db:.1f}", f"{dp:.1f}", "75", "101000"] + ["0"] * 10 + ["90", "3.0"] + ["0"] * 13
+            rows.append(",".join(x) + "\n")
+    path.write_text("".join(rows))
+
+
+def test_schedules_and_design_days():
+    """冰水出水溫度限制在曲線有效範圍、恆溫器與運轉時間改用系統時間表、設計日換成氣象檔的。"""
+    cfg, ex = _two_chillers()
+    for u in cfg.units:
+        u.ranges.tchw_min, u.ranges.tchw_max = 6.0, 10.0
+    cfg.schedules.chw_setpoint.update({"夏": 6.0, "冬": 12.0})                # 12°C 超出有效範圍 → 寫成 10
+    cfg.schedules.zone_cooling.update({"夏": 25.0})
+    cfg.schedules.groups["chiller"].weekday = DayPlan(True, 7, 19)
+    cfg.schedules.groups["coil"].apply = True
+    cfg.schedules.groups["coil"].weekday = DayPlan(True, 6, 20)
+    tmp = ROOT / "runs" / "pytest"
+    tmp.mkdir(parents=True, exist_ok=True)
+    for header, expect_cool in ((CHICAGO_DESIGN, 33.3), ("", None)):
+        epw = tmp / ("with_header.epw" if header else "no_header.epw")
+        _full_epw(epw, design=header)
+        doc = IDFDocument.load(BUILDING, IDD_)
+        cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+        build_idf(doc, cfg, EXAMPLES, weather={"epw": str(epw)})
+        d2 = IDFDocument(doc.render(), IDD_)
+        chw = d2.get("Schedule:Compact", "冰機建置系統 冰水出水溫度")
+        vals = [float(chw.fields[i + 1]) for i, f in enumerate(chw.fields) if f.startswith("Until")]
+        assert min(vals) >= 6 and max(vals) <= 10 and 6.0 in vals and 10.0 in vals, vals
+        spm = [o for o in d2.all("SetpointManager:Scheduled") if o.fields[2] == "冰機建置系統 冰水出水溫度"]
+        assert spm
+        cool_ts = d2.all("ThermostatSetpoint:SingleCooling")
+        heat_ts = d2.all("ThermostatSetpoint:SingleHeating")
+        assert cool_ts and all(d2.get_field(o, "Setpoint Temperature Schedule Name") == "冰機建置系統 室內冷氣溫度" for o in cool_ts)
+        assert heat_ts and all(d2.get_field(o, "Setpoint Temperature Schedule Name") == "冰機建置系統 暖氣開啟溫度" for o in heat_ts)
+        lp = analyze(d2, "LMW-200AFV")
+        so = [o for o in d2.all("PlantEquipmentOperationSchemes") if o.name == d2.get_field(lp.chw_loop.obj, "Plant Equipment Operation Scheme Name")]
+        assert so[0].fields[3] == "冰機建置系統 運轉時間 冰機"
+        assert d2.get_field(lp.chw_loop.obj, "Availability Manager List Name") == "冰機建置系統 冰水迴路 可用清單"
+        assert all(d2.get_field(o, "Availability Manager List Name") == "冰機建置系統 空調箱 可用清單" for o in d2.all("AirLoopHVAC"))
+        dd = d2.all("SizingPeriod:DesignDay")
+        assert len(dd) == 2, [o.name for o in dd]
+        cool = next(o for o in dd if "冷房" in o.name)
+        t_cool = as_float(d2.get_field(cool, "Maximum Dry-Bulb Temperature"))
+        if expect_cool:      # 檔頭有 ASHRAE 設計條件：直接用（跟 .ddy 一樣）
+            assert t_cool == expect_cool and as_float(d2.get_field(cool, "Wetbulb or DewPoint at Maximum Dry-Bulb")) == 23.7
+        else:                # 檔頭空白：用逐時資料估（假氣象檔最高 35°C）
+            assert 34 < t_cool <= 35
+        loc = d2.all("Site:Location")
+        assert len(loc) == 1 and as_float(d2.get_field(loc[0], "Latitude")) == 25.13
+    lv = {c.item: c.level for c in check_schedules(cfg)}
+    assert lv["冰水出水溫度在曲線有效範圍內"] == "warn" and lv["暖氣開啟溫度 < 冷氣溫度"] == "pass"
+    cfg.schedules.heating_on_c = 27
+    assert {c.item: c.level for c in check_schedules(cfg)}["暖氣開啟溫度 < 冷氣溫度"] == "fail"
+    cfg.schedules.groups["cw"].weekday = DayPlan(True, 8, 18)                  # 冰機 7 點開，冷卻水塔 8 點才開
+    assert any(c.item.startswith("冰機開著但冷卻水泵") for c in check_schedules(cfg))
+
+
+def test_chw_modes():
+    """冰水出水溫度三種控制方式：固定／依室外乾球重設／跟著室外濕球；溫度都限制在冰機曲線有效範圍內。"""
+    cfg, ex = _two_chillers()
+    for u in cfg.units:
+        u.ranges.tchw_min, u.ranges.tchw_max = 6.0, 10.0
+    s = cfg.schedules
+    s.chw_mode, s.chw_sp_at_oa_low, s.chw_sp_at_oa_high = "oa_reset", 12.0, 7.0      # 12 → 10
+    doc = IDFDocument.load(BUILDING, IDD_)
+    cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+    build_idf(doc, cfg, EXAMPLES)
+    d2 = IDFDocument(doc.render(), IDD_)
+    oa = d2.all("SetpointManager:OutdoorAirReset")
+    lp = analyze(d2, "LMW-200AFV")
+    targets = {o.fields[-1].lower() for o in oa}
+    nl = {o.name.lower() for o in d2.all("NodeList") if lp.chw_loop.setpoint_node.lower() in [v.lower() for v in o.fields[1:]]}
+    assert targets & ({lp.chw_loop.setpoint_node.lower()} | nl), targets
+    assert all(as_float(d2.get_field(o, "Setpoint at Outdoor Low Temperature")) == 10 for o in oa)
+    assert not [o for o in d2.all("SetpointManager:Scheduled") if o.fields[2] == "冰機建置系統 冰水出水溫度"]
+    assert not [c for c in check_schedules(cfg) if c.level == "fail"]
+    s.chw_mode, s.chw_wb_offset, s.chw_wb_min, s.chw_wb_max = "follow_wb", -16.0, 5.0, 12.0  # 5、12 → 6、10
+    doc = IDFDocument.load(BUILDING, IDD_)
+    build_idf(doc, cfg, EXAMPLES)
+    d2 = IDFDocument(doc.render(), IDD_)
+    fw = [o for o in d2.all("SetpointManager:FollowOutdoorAirTemperature") if "冷卻水" not in o.name]
+    assert fw and all(d2.get_field(o, "Reference Temperature Type") == "OutdoorAirWetBulb" for o in fw)
+    assert all(as_float(d2.get_field(o, "Minimum Setpoint Temperature")) == 6 and
+               as_float(d2.get_field(o, "Maximum Setpoint Temperature")) == 10 for o in fw)
+    assert not d2.all("SetpointManager:OutdoorAirReset")
+    # 設定檔載入時一律用四季固定出水溫度（介面目前只提供這種）
+    from core.spec import Schedules
+    old = Schedules.from_dict({"chw_mode": "oa_reset", "chw_setpoint": {"春": 9.0, "夏": 7.5, "秋": 9.0, "冬": 10.0}})
+    assert old.chw_mode == "fixed" and old.chw_setpoint["夏"] == 7.5
+    old = Schedules.from_dict({"heating": False, "heating_on_c": 18.0, "apply_zone": False})
+    assert old.heating and old.apply_zone and old.heating_on_c == 5.0
+
+
+def test_tower_design_from_schedule():
+    """冷卻水迴路設計條件照冷卻水塔設備表；設定可以改（換案場）；水量差太多會提醒；重新上傳不重複。"""
+    cfg, ex = _two_chillers()
+    t = cfg.towers
+    t.rows = [TowerRow("CT-1", 3, 3000.0, 11.0, 1)]
+    t.t_in, t.t_out, t.wetbulb, t.cw_approach, t.cw_min = 36.0, 31.0, 27.0, 4.0, 20.0
+    assert cfg.tower_design() == (31.0, 5.0)
+    doc = IDFDocument.load(BUILDING, IDD_)
+    cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+    build_idf(doc, cfg, EXAMPLES)
+    d2 = IDFDocument(doc.render(), IDD_)
+    tw = d2.all("CoolingTower:VariableSpeed:Merkel")[0]
+    assert round(as_float(d2.get_field(tw, "Design Water Flow Rate")) * 60000) == 9000
+    assert as_float(d2.get_field(tw, "Design Fan Power")) == 33000 and as_float(d2.get_field(tw, "Number of Cells")) == 3
+    assert as_float(d2.get_field(tw, "Design Approach Temperature")) == 4
+    fw = [o for o in d2.all("SetpointManager:FollowOutdoorAirTemperature") if "冷卻水" in o.name][0]
+    assert as_float(d2.get_field(fw, "Offset Temperature Difference")) == 4 and as_float(d2.get_field(fw, "Minimum Setpoint Temperature")) == 20
+    topo = analyze(d2, "LMW-200AFV")
+    flow = [c for c in check_pumps_and_building(cfg, d2, topo) if c.item == "冷卻水塔水量 ≈ 冰機冷卻水量"]
+    assert flow and flow[0].level == "pass"               # 9000 ÷ 8750
+    t.rows[0].count = 1
+    flow = [c for c in check_pumps_and_building(cfg, d2, topo) if c.item == "冷卻水塔水量 ≈ 冰機冷卻水量"]
+    assert flow and flow[0].level == "warn"
+    # 重新上傳系統輸出的 IDF 再產生一次：曲線、設定點、外氣停機都不重複
+    cfg.operation.oa_lockout_c = 10.0
+    cfg.chiller_object = "LMW-200AFV"
+    d3 = IDFDocument(d2.render(), IDD_)
+    cfg.pumps = default_pumps(cfg, d3, analyze(d3, "LMW-200AFV"))
+    build_idf(d3, cfg, EXAMPLES)
+    d4 = IDFDocument(d3.render(), IDD_)
+    names = [(o.type.lower(), o.name.lower()) for o in d4.all() if o.name]
+    dup = {x for x in names if names.count(x) > 1 and x[0].startswith(("curve:", "table:", "setpointmanager:", "availabilitymanager",
+                                                                       "outdoorair:node", "coolingtower"))}
+    assert not dup, dup
+    lst = d4.get("AvailabilityManagerAssignmentList", d4.get_field(analyze(d4, "LMW-200AFV").chw_loop.obj, "Availability Manager List Name"))
+    assert sum(v == "冰機建置系統 外氣低溫停機" for v in lst.fields) == 1
+    assert as_float(d4.get("AvailabilityManager:LowTemperatureTurnOff", "冰機建置系統 外氣低溫停機").fields[2]) == 10
+
+
+def test_eirfplr_forms_and_min_unload():
+    """500AFV：三次式在滿載附近只凸起 0.7%，可以接受（以前會退回二次式、50% 點差 22%）；
+    形狀真的不合理時改用查表（每點都準）；點低於最低卸載比例時擬合位置跟 EnergyPlus 一致。"""
+    from core.curves import reproduce_iplv
+    cfg, ex = _two_chillers()
+    u5 = cfg.units[1]
+    # 中興電工 LMW-500AFV 送審資料的 IPLV（CNS 12575 測試水溫）
+    u5.user.iplv = [dict(label=f"點{i + 1}", load_pct=a, cap_kw=b, power_kw=c, tchw=7.0, tcond=d) for i, (a, b, c, d) in enumerate(
+        [(100.0, 1758.0, 247.6, 30.0), (74.96, 1317.85, 167.84, 24.0), (50.90, 894.87, 72.81, 19.0), (25.33, 445.35, 39.48, 19.0)])]
+    cs = compute_curves(u5, ex)
+    assert u5.fields.eirfplr_form == "cubic"
+    assert max(abs(r["err_pct"]) for r in reproduce_iplv(cs.model, u5.user.iplv_points())) < 0.01
+    # 預設最低卸載、最低運轉比例都是 0.15
+    assert cfg.units[0].fields.min_unload == 0.15 and cfg.units[0].fields.min_plr == 0.15
+    # 200AFV：最低卸載 0.25 高於 25% 點的 PLR（0.20）→ 擬合放在 0.25，EnergyPlus 重現誤差 0
+    u2 = cfg.units[0]
+    u2.fields.min_unload = 0.25
+    cs = compute_curves(u2, ex)
+    d = [r for r in cs.eirfplr.rows if r["label"].startswith("D")][0]
+    assert d["plr"] < 0.25 and d["x_fit"] == 0.25
+    assert max(abs(r["err_pct"]) for r in reproduce_iplv(cs.model, u2.user.iplv_points())) < 0.01
+    from core.checks import check_curves
+    mu = [c for c in check_curves(u2, cs, ex) if c.item == "最低卸載比例 ≤ IPLV 最低點"]
+    assert mu and mu[0].level == "warn" and "0.203" in mu[0].detail
+    u2.fields.min_unload = u2.fields.min_plr = 0.15
+    cs2 = compute_curves(u2, ex)
+    assert [c.level for c in check_curves(u2, cs2, ex) if c.item == "最低卸載比例 ≤ IPLV 最低點"] == ["pass"]
+    u2.fields.min_unload = 0.25
+    # 故意做一組三次式會大轉彎的資料 → 查表
+    bad = copy.deepcopy(u2)
+    bad.fields.min_unload = bad.fields.min_plr = 0.15
+    bad.user.iplv[1]["power_kw"] = 95.0
+    cs = compute_curves(bad, ex)
+    assert bad.fields.eirfplr_form == "table" and cs.eirfplr_curve.kind == "table"
+    assert max(abs(r["err_pct"]) for r in reproduce_iplv(cs.model, bad.user.iplv_points())) < 0.01
+    objs = cs.eirfplr_curve.idf_objects()
+    assert [t for t, _ in objs] == ["Table:IndependentVariable", "Table:IndependentVariableList", "Table:Lookup"]
+    doc = IDFDocument.load(BUILDING, IDD_)
+    cfg.units[0] = bad
+    cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+    build_idf(doc, cfg, EXAMPLES)
+    d2 = IDFDocument(doc.render(), IDD_)
+    ch = d2.get("Chiller:Electric:EIR", "LMW-200AFV")
+    look = d2.get("Table:Lookup", d2.get_field(ch, "Electric Input to Cooling Output Ratio Function of Part Load Ratio Curve Name"))
+    assert look is not None and d2.get("Table:IndependentVariableList", look.fields[1]) is not None
+    # 再產生一次（重新上傳），查表的三個物件不重複
+    cfg.chiller_object = "LMW-200AFV"
+    d3 = IDFDocument(d2.render(), IDD_)
+    cfg.pumps = default_pumps(cfg, d3, analyze(d3, "LMW-200AFV"))
+    build_idf(d3, cfg, EXAMPLES)
+    d4 = IDFDocument(d3.render(), IDD_)
+    assert len(d4.all("Table:Lookup")) == 1 and len(d4.all("Table:IndependentVariable")) == 1
+
+
+def test_chw_loop_design_from_all_chillers():
+    """冰水迴路 Sizing:Plant：出水溫度取各台最低，溫差依冰水量加權。"""
+    cfg, ex = _two_chillers()
+    a, b = cfg.units[0].user, cfg.units[1].user
+    a.chw_return, a.chw_supply, a.chw_lpm = 12.0, 7.0, 2000.0
+    b.chw_return, b.chw_supply, b.chw_lpm = 13.0, 6.0, 5000.0
+    exit_c, dt_c = cfg.chw_design()
+    assert exit_c == 6.0 and abs(dt_c - (2000 * 5 + 5000 * 7) / 7000) < 1e-3, (exit_c, dt_c)
+    doc = IDFDocument.load(BUILDING, IDD_)
+    t0 = analyze(doc, "Big Chiller")
+    if not [o for o in doc.all("Sizing:Plant") if doc.get_field(o, "Loop Type").lower() == "cooling"]:
+        doc.new_object("Sizing:Plant", {"Plant or Condenser Loop Name": t0.chw_loop.name, "Loop Type": "Cooling",
+                                        "Design Loop Exit Temperature": 7.22, "Loop Design Temperature Difference": 6.67})
+    cfg.pumps = default_pumps(cfg, doc, t0)
+    build_idf(doc, cfg, EXAMPLES)
+    d2 = IDFDocument(doc.render(), IDD_)
+    topo = analyze(d2, "LMW-200AFV")
+    sp = [o for o in d2.all("Sizing:Plant")
+          if d2.get_field(o, "Plant or Condenser Loop Name").lower() == topo.chw_loop.name.lower()]
+    assert sp, "範例建築應該有冰水迴路的 Sizing:Plant"
+    assert as_float(d2.get_field(sp[0], "Design Loop Exit Temperature")) == 6.0
+    assert abs(as_float(d2.get_field(sp[0], "Loop Design Temperature Difference")) - 6.429) < 1e-3
+    assert [c for c in check_pumps_and_building(cfg, d2, topo) if c.item == "各台冰機額定冰水出水溫度不同"]
+    # 額定一樣（12→7）→ 7°C、5°C
+    b.chw_return, b.chw_supply = 12.0, 7.0
+    assert cfg.chw_design() == (7.0, 5.0)
+
+
+def test_coil_flow_check():
+    """建築裡寫死的冰水盤管設計水量加總 vs 冰機額定冰水量：差太多提醒，接近就通過。"""
+    from core.checks import COIL_FLOW_FIELDS, check_coil_flow
+    cfg, ex = _cfg()
+    doc = IDFDocument.load(BUILDING, IDD_)
+    cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+    build_idf(doc, cfg, EXAMPLES)
+    d2 = IDFDocument(doc.render(), IDD_)
+    topo = analyze(d2, "Big Chiller")
+    cs = check_coil_flow(cfg, d2, topo)
+    assert cs, "測試建築應該有冰水盤管"
+    coils = [c for c in topo.chw_loop.demand_components if c.type.lower() in COIL_FLOW_FIELDS]
+    coil_lpm = sum(as_float(d2.get_field(d2.find_by_name(c.name, [c.type]), COIL_FLOW_FIELDS[c.type.lower()])) or 0
+                   for c in coils) * 60000
+    assert coil_lpm > 0
+    if cs[0].item.startswith("冰水盤管設計水量 ≈"):
+        cfg.user.chw_lpm = coil_lpm * 20                       # 冰機水量是盤管的 20 倍 → 提醒
+        assert check_coil_flow(cfg, d2, topo)[0].level == "warn"
+        cfg.user.chw_lpm = coil_lpm                            # 一樣 → 通過
+        assert check_coil_flow(cfg, d2, topo)[0].level == "pass"
+
+
+def test_rebuild_from_own_output():
+    """把這個系統輸出的 IDF 當建築檔再上傳一次：不能產生重複名稱（EnergyPlus 會 Severe／Fatal）。"""
+    import collections
+    cfg, ex = _two_chillers()
+    doc = IDFDocument.load(BUILDING, IDD_)
+    cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+    build_idf(doc, cfg, EXAMPLES)
+    out1 = doc.render()
+    cfg2, _ = _two_chillers()
+    cfg2.chiller_object = "LMW-200AFV"
+    doc2 = IDFDocument(out1, IDD_)
+    cfg2.pumps = default_pumps(cfg2, doc2, analyze(doc2, "LMW-200AFV"))
+    build_idf(doc2, cfg2, EXAMPLES)
+    d2 = IDFDocument(doc2.render(), IDD_)
+    named = collections.Counter((o.type.lower(), o.name.lower()) for o in d2.all()
+                                if o.name and not o.type.lower().startswith("output:"))
+    dup = [k for k, v in named.items() if v > 1]
+    assert not dup, dup
+    assert len(d2.all("PlantEquipmentOperation:CoolingLoad")) >= 1
+
+
+def test_design_wetbulb():
+    """濕球溫度反算：30°C、相對濕度 50%（露點 18.44°C）→ 約 22.0°C；EPW 取 0.4% 設計值。"""
+    assert abs(float(wetbulb(30, 18.44, 101325)) - 22.0) < 0.1
+    assert abs(float(wetbulb(20, 20, 101325)) - 20.0) < 0.01               # 飽和時濕球 = 乾球
+    tmp = ROOT / "runs" / "pytest"
+    tmp.mkdir(parents=True, exist_ok=True)
+    epw = tmp / "wb.epw"
+    epw.write_text("\n" * 8 + "".join(f"2017,7,1,{h},60,x,{25 + (h == 24) * 10},{20 + (h == 24) * 5},50,101325\n"
+                                     for h in range(1, 25)) + "2017,7,2,1,60,x,99.9,99.9,999,999999\n")
+    r = design_wetbulb(epw)
+    assert r["hours"] == 24 and abs(r["max"] - float(wetbulb(35, 25, 101325))) < 1e-6
+
+
+def test_distribution_rules():
+    """跟 EnergyPlus 原始碼一樣的分配規則（200AFV 排第一、500AFV 排第二）。"""
+    m = [Machine("A", 703.2, 0.2), Machine("B", 1758.0, 0.2)]
+    r = lambda load, k: [round(v, 1) for v in distribute(load, m, k).values()]
+    assert r(1000, "SequentialLoad") == [703.2, 296.8]
+    assert r(1000, "UniformLoad") == [500.0, 500.0]
+    assert r(1000, "UniformPLR") == [285.7, 714.3]
+    assert r(1000, "SequentialUniformPLR") == [285.7, 714.3]
+    assert r(600, "SequentialUniformPLR") == [600.0, 0.0]
+    assert r(600, "UniformPLR") == [171.4, 428.6]
+    assert r(1000, "Optimal") == r(1000, "SequentialLoad")              # 最佳負載率 1.0 時一樣
+
+
+def test_old_config_json():
+    """舊版（只有一台冰機）的設定檔也要能載入。"""
+    old = '{"chiller_object": "Big Chiller", "example_name": "X", "user": {"cap_kw": 703.2}, "fixes": {"scale_cooling_tower": true}}'
+    cfg = ProjectConfig.from_json(old)
+    assert cfg.names() == ["Big Chiller"] and cfg.example_name == "X" and cfg.user.cap_kw == 703.2
+    cfg2 = ProjectConfig.from_json(cfg.to_json())
+    assert cfg2.names() == ["Big Chiller"]
+
+
+def test_mock_simulation(tmp_path=None):
+    tmp = Path(tmp_path or (ROOT / "runs" / "pytest"))
+    cfg, ex = _two_chillers()
+    doc = IDFDocument.load(BUILDING, IDD_)
+    cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+    build_idf(doc, cfg, EXAMPLES)
+    topo = analyze(doc, "LMW-200AFV")
+    pumps, towers, nodes = check_inputs_for_topology(topo)
+    chs = [(u.name, doc.get_field(doc.get("Chiller:Electric:EIR", u.name), "Chilled Water Outlet Node Name")) for u in cfg.units]
+    epw = tmp / "fake.epw"
+    tmp.mkdir(parents=True, exist_ok=True)
+    epw.write_text("\n" * 8 + "".join(f"2017,7,{d},{h},60,x\n" for d in range(1, 10) for h in range(1, 25)))
+    res = run_check(str(ROOT / "tests" / "mock_eplus"), doc.render(), IDD_, str(epw), (7, 3, 7, 9), chs, pumps, towers, nodes, tmp)
+    assert res.ok, res.stdout
+    d3 = IDFDocument((res.out_dir / "check.idf").read_text(), IDD_)
+    rp = d3.all("RunPeriod")
+    assert len(rp) == 1 and d3.get_field(rp[0], "Day of Week for Start Day") == "Monday"   # 2017/7/3 是星期一
+    sc = d3.all("SimulationControl")[0]
+    assert d3.get_field(sc, "Run Simulation for Weather File Run Periods") == "Yes"
+    assert d3.get_field(sc, "Do Plant Sizing Calculation") == "No"                       # 不再強制開 plant sizing
+    df = load_timeseries(res.csv_path)
+    assert len(df) == 7 * 24 * 6
+    cs_map = {u.name: compute_curves(u, ex) for u in cfg.units}
+    ana = analyze_sim(df, cfg, cs_map, pumps, [n for n, _ in chs])
+    hc = [c for c in ana["checks"] if c.item.startswith("抽樣驗算：公式")]
+    assert len(hc) == 2 and all(c.level == "pass" for c in hc), hc
+    assert set(ana["on"]) == {"LMW-200AFV", "LMW-500AFV"}
+    assert any(c.item.startswith("同時運轉的冰機台數") for c in ana["checks"])
+    m = [c for c in ana["checks"] if c.item == "冰機總能力跟建築負載是否匹配"]
+    assert m and m[0].level == "pass", m
+    # 假造「冰機一直滿載、出水溫度壓不下來」：要判成不匹配（紅色）
+    df2 = df.copy()
+    for i in range(2):
+        on_ = df2[f"c{i}_chiller_q_w"] > 1
+        df2.loc[on_, f"c{i}_chiller_plr"] = 1.0
+        df2.loc[on_, f"c{i}_chw_out_c"] = 9.0
+    m2 = [c for c in analyze_sim(df2, cfg, cs_map, pumps, [n for n, _ in chs])["checks"]
+          if c.item == "冰機總能力跟建築負載是否匹配"]
+    assert m2 and m2[0].level == "fail", m2
+    er = parse_err(res.err_path, ["LMW-200AFV"])
+    assert er.completed and er.warnings == 1 and er.severe == 0
+    assert res.meta["missing_variables"] == ["c0_false_load_w", "c1_false_load_w"]
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

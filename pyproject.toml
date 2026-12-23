@@ -1,0 +1,25 @@
+[project]
+name = "chiller-idf-builder"
+version = "0.1.0"
+description = "冰機 IDF 建置系統：挑選 EnergyPlus 範例冰機、修正曲線與泵浦、檢查並輸出 IDF"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "streamlit>=1.40",
+    "plotly>=5.20",
+    "pandas>=2.0",
+    "numpy>=1.24",
+]
+
+# EnergyPlus 本體不在 PyPI 上，不能用 uv / pip 安裝。
+# 請用官方安裝程式安裝後，在系統「0 專案設定」填入安裝目錄，
+# 或設定環境變數 ENERGYPLUS_DIR。系統會自動從安裝目錄載入 pyenergyplus。
+
+[dependency-groups]
+dev = [
+    "pyflakes>=3.0",
+]
+
+[tool.uv]
+# 這是應用程式，不是要發佈的套件：uv 只安裝相依套件，不打包專案本身
+package = false
