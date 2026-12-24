@@ -621,8 +621,8 @@ if __name__ == "__main__":
 
 
 def test_primary_secondary_pumps():
-    """一次／二次泵（預設）：每台冰機前面一台定頻一次冰水泵、原本的冰水泵移到需求端當二次泵、CommonPipe、ConstantFlow；
-    冷卻水泵 = 各台冷卻水泵合併（流量、耗電加總，線性曲線）；重新上傳輸出檔再做一次結果不變。"""
+    """一次／二次泵（預設）：每台冰機前面一台定頻一次冰水泵、ConstantFlow；二次泵不放進模擬（原本的冰水泵換成管子、
+    不用 CommonPipe），耗電用 EMS 公式算；冷卻水泵 = 各台冷卻水泵合併；重新上傳輸出檔再做一次結果不變。"""
     from core.plant_edit import undo_primary_secondary
     from core.pipeline import effective_pumps
     cfg, ex = _two_chillers()
@@ -637,8 +637,7 @@ def test_primary_secondary_pumps():
     text = doc.render()
     d2 = IDFDocument(text, IDD_)
     lp = d2.all("PlantLoop")[0]
-    chw = [o for o in d2.all("PlantLoop") if d2.get_field(o, "Common Pipe Simulation") == "CommonPipe"]
-    assert len(chw) == 1
+    assert not [o for o in d2.all("PlantLoop") if d2.get_field(o, "Common Pipe Simulation") == "CommonPipe"]
     for u in cfg.units:
         pump = d2.get("Pump:ConstantSpeed", f"冰機建置系統 {u.name} 一次冰水泵")
         assert pump is not None
@@ -649,14 +648,18 @@ def test_primary_secondary_pumps():
         b = [b for b in br if f"冰機建置系統 {u.name} 一次冰水泵" in b.fields][0]
         assert b.fields[2] == "Pump:ConstantSpeed" and b.fields[6] == "Chiller:Electric:EIR"
         assert b.fields[5] == b.fields[8] == d2.get_field(ch, "Chilled Water Inlet Node Name")    # 泵浦出口 = 冰機入口
-    sec = d2.get("Pump:VariableSpeed", "Circ Pump")
-    assert d2.get_field(sec, "Outlet Node Name") == "冰機建置系統 二次冰水泵出口節點"
-    dem = [b for b in d2.all("Branch") if "Circ Pump" in b.fields][0]
-    assert dem.fields[2] == "Pump:VariableSpeed" and dem.name.lower().startswith("cooling demand")
-    assert d2.get("Pipe:Adiabatic", "冰機建置系統 冰水一次側入口管") is not None
-    exp_sec = pump_power_w(cfg.total_chw_m3s(), 33.4, cfg.pump_eff)                # 二次泵耗電自動算
-    assert abs(as_float(d2.get_field(sec, "Design Power Consumption")) - exp_sec) < 1
-    assert abs(as_float(d2.get_field(sec, "Design Maximum Flow Rate")) - cfg.total_chw_m3s()) < 1e-6
+    assert d2.get("Pump:VariableSpeed", "Circ Pump") is None                          # 二次泵不放進模擬
+    pipe = d2.get("Pipe:Adiabatic", "冰機建置系統 冰水一次側入口管（原 Circ Pump）")
+    assert pipe is not None
+    prog = d2.get("EnergyManagementSystem:Program", "CIB_SecPumpProgram")
+    assert prog is not None and all(len(l) <= 100 for l in prog.fields)                # EnergyPlus 欄位最多 100 字元
+    exp_sec = pump_power_w(cfg.total_chw_m3s(), 33.4, cfg.pump_eff)                # 二次泵設計耗電
+    assert any(f"{round(exp_sec, 1):.2f}" in l for l in prog.fields)
+    assert any(f"{cfg.total_chw_m3s() * 998.0:.4f}" in l for l in prog.fields)
+    sensors = d2.all("EnergyManagementSystem:Sensor")
+    assert sensors and all(o.fields[2] == "System Node Mass Flow Rate" for o in sensors)
+    met = d2.all("EnergyManagementSystem:MeteredOutputVariable")
+    assert met and met[0].fields[4:7] == ["Electricity", "Plant", "Pumps"]
     cp = d2.get("Pump:VariableSpeed", "Cond Circ Pump")
     expect_w = sum(pump_power_w(u.user.cw_m3s, u.cwp_head_m, cfg.pump_eff) for u in cfg.units)
     assert abs(as_float(d2.get_field(cp, "Design Power Consumption")) - expect_w) < 1
@@ -664,7 +667,9 @@ def test_primary_secondary_pumps():
     d3 = IDFDocument(text, IDD_)
     undo_primary_secondary(d3)
     assert not [o for o in d3.all("Pump:ConstantSpeed") if "一次冰水泵" in o.name]
-    assert d3.get("Pipe:Adiabatic", "冰機建置系統 冰水一次側入口管") is None
+    assert d3.get("Pipe:Adiabatic", "冰機建置系統 冰水一次側入口管（原 Circ Pump）") is None
+    assert d3.get("Pump:VariableSpeed", "Circ Pump") is not None                      # 換回泵浦
+    assert not d3.all("EnergyManagementSystem:Program")
     d4 = IDFDocument(text, IDD_)
     cfg.chiller_object = cfg.units[0].name
     cfg.pumps = default_pumps(cfg, d4, analyze(d4, cfg.chiller_object))
@@ -712,3 +717,26 @@ def test_supply_air_singlezone_replaced():
     cfg.schedules.apply_sat, cfg.schedules.supply_air_c = True, 12.0
     cfg.schedules.chw_setpoint["夏"] = 10.0
     assert {c.item: c.level for c in check_schedules(cfg)}["送風溫度比冰水出水溫度高 5°C 以上"] == "warn"
+
+
+
+def test_secondary_ems_many_coils():
+    """盤管很多時，流量加總分好幾行，每行都不超過 100 字元。"""
+    from core.plant_edit import apply_secondary_pump_ems
+    from core.pipeline import effective_pumps
+    import core.plant_edit as pe
+    cfg, _ = _two_chillers()
+    doc = IDFDocument.load(BUILDING, IDD_)
+    cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+    sec = [p for p in effective_pumps(cfg) if p.role == "chw"][0]
+    orig = pe.demand_coil_inlets
+    pe.demand_coil_inlets = lambda d, f: [(f"Coil {k}", f"Coil {k} Water Inlet Node") for k in range(23)]
+    try:
+        apply_secondary_pump_ems(doc, cfg, "Big Chiller", sec)
+    finally:
+        pe.demand_coil_inlets = orig
+    prog = doc.get("EnergyManagementSystem:Program", "CIB_SecPumpProgram")
+    assert len(doc.all("EnergyManagementSystem:Sensor")) == 23
+    assert all(len(l) <= 100 for l in prog.fields)
+    assert sum(l.count("CIB_SecF") - l.count("CIB_SecFlow") - l.count("CIB_SecFrac") for l in prog.fields
+               if l.startswith("SET CIB_SecFlow = CIB_SecFlow")) == 23

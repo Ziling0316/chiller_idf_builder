@@ -1088,7 +1088,8 @@ elif page == PAGES[6]:
                    "Ø 一次冰水泵、冷卻水泵：每台冰機各一台，定頻，跟著冰機開關。  \n"
                    "Ø 二次冰水泵：變頻，依建築需要的水量把冰水送出去。  \n"
                    "Ø 兩邊水量不一樣時，多出來的水從旁通管繞回去。  \n"
-                   "產生 IDF 時系統會自動接好這些泵浦，不用另外設定。")
+                   "產生 IDF 時系統會自動接好這些泵浦，不用另外設定。  \n"
+                   "**注意：EnergyPlus 裡只模擬一次泵；二次泵不放進模擬，耗電用公式算，盤管的冰水量由盤管自己決定。**")
         st.subheader("每台冰機的一次冰水泵、冷卻水泵")
         st.caption("只要填揚程。水量直接用步驟 1 的冰水量、冷卻水量；耗電由系統自動算（水量 × 揚程 × 9.79 ÷ 泵浦總效率），"
                    "不用填。設備表上的馬達 kW 是額定值，實際耗電通常比較低，所以不直接用。預設揚程是海科館泵浦設備表："
@@ -1151,16 +1152,21 @@ elif page == PAGES[6]:
                            "所以合併成一台。開幾台冰機，流量就是那幾台的冷卻水量，耗電約等於那幾台定頻冷卻水泵相加；"
                            "定頻泵浦不會降轉速，所以不需要耗電曲線和最低流量。")
                 continue
-            if ps_mode:
+            if ps_mode and ps.role == "chw":
                 ps.speed = "variable"
-                st.caption("二次冰水泵固定是變頻（Pump:VariableSpeed）。")
+                st.info("二次冰水泵不放進 EnergyPlus 模擬，耗電用公式算：  \n"
+                        "Ø 流量 = 所有盤管的冰水量加總（盤管自己決定要多少水）  \n"
+                        "Ø 流量比例 = 流量 ÷ 最大流量，低於最低流量比例時用最低流量比例  \n"
+                        "Ø 耗電 = 設計耗電 × 耗電曲線（流量比例）  \n"
+                        "結果在輸出變數 Secondary Chilled Water Pump Electricity Rate，也記進 Pumps 電表。")
+                st.caption("為什麼不放進模擬：EnergyPlus 的一次／二次泵（CommonPipe）會把二次泵的流量硬塞給盤管節點，"
+                           "盤管水側用很大的流量乘上溫差，熱量會多算好幾倍；冬天二次泵常打到最大流量、盤管只需要一點冷量時特別嚴重。")
             else:
                 ps.speed = "variable" if st.radio("定頻／變頻", ["變頻（Pump:VariableSpeed）", "定頻（Pump:ConstantSpeed）"],
                                                   index=0 if ps.speed == "variable" else 1, key=K(f"{ps.role}_sp"),
                                                   horizontal=True, help=N.PUMP["speed"]).startswith("變頻") else "constant"
             if ps.role == "chw" and ps_mode:
-                st.caption("所有冰機的 Chiller Flow Mode 設成 ConstantFlow（一次冰水泵定頻，冰機開機時冰水量固定）。"
-                           "最大流量 = 步驟 1 各台冰水量加總；預設揚程 33.4 m 是海科館 SCP-D1～D5。")
+                st.caption("最大流量 = 步驟 1 各台冰水量加總；預設揚程 33.4 m 是海科館 SCP-D1～D5。")
             elif ps.role == "chw":
                 st.caption("所有冰機的 Chiller Flow Mode 會跟著設成 " +
                            ("LeavingSetpointModulated（冰水量跟著負載變）。" if ps.speed == "variable"
@@ -1173,14 +1179,15 @@ elif page == PAGES[6]:
             pw = next(p for p in eff_ps if p.role == ps.role).power_w
             st.caption((f"設計耗電（自動算）= {pw / 1000:.1f} kW" if pw else "設計耗電：沒填揚程，交給 EnergyPlus 自動算") +
                        "。水量 × 揚程 × 9.79 ÷ 泵浦總效率。")
-            c2 = st.columns(2)
-            ps.motor_eff = c2[0].number_input("馬達效率", value=float(ps.motor_eff), min_value=0.1, max_value=1.0, step=0.01,
-                                              key=K(f"{ps.role}_eff"), help=N.PUMP["eff"])
-            ps.frac_to_fluid = c2[1].number_input("損失熱進水比例", value=float(ps.frac_to_fluid), min_value=0.0, max_value=1.0,
-                                                  step=0.05, key=K(f"{ps.role}_ff"), help=N.PUMP["frac_fluid"])
-            cts = list(N.CONTROL_TYPES)
-            ps.control_type = st.selectbox("Pump Control Type", cts, index=cts.index(ps.control_type),
-                                           format_func=lambda k: N.CONTROL_TYPES[k], key=K(f"{ps.role}_ct"))
+            if not (ps_mode and ps.role == "chw"):          # 公式算的二次泵用不到這三個 EnergyPlus 欄位
+                c2 = st.columns(2)
+                ps.motor_eff = c2[0].number_input("馬達效率", value=float(ps.motor_eff), min_value=0.1, max_value=1.0,
+                                                  step=0.01, key=K(f"{ps.role}_eff"), help=N.PUMP["eff"])
+                ps.frac_to_fluid = c2[1].number_input("損失熱進水比例", value=float(ps.frac_to_fluid), min_value=0.0,
+                                                      max_value=1.0, step=0.05, key=K(f"{ps.role}_ff"), help=N.PUMP["frac_fluid"])
+                cts = list(N.CONTROL_TYPES)
+                ps.control_type = st.selectbox("Pump Control Type", cts, index=cts.index(ps.control_type),
+                                               format_func=lambda k: N.CONTROL_TYPES[k], key=K(f"{ps.role}_ct"))
             if ps.speed == "variable":
                 orders = list(N.CURVE_ORDERS)
                 ps.curve_order = st.selectbox("耗電曲線（流量變小時耗電怎麼降）", orders,
@@ -1401,8 +1408,8 @@ elif page == PAGES[8]:
         objs += [o for o in doc.all("PlantEquipmentOperation:CoolingLoad", "PlantEquipmentList",
                                     "AvailabilityManager:LowTemperatureTurnOff", "SetpointManager:FollowOutdoorAirTemperature",
                                     "CoolingTower:VariableSpeed:Merkel", "Pump:ConstantSpeed", "Pipe:Adiabatic",
-                                    "SetpointManager:Scheduled")
-                 if o.name.startswith("冰機建置系統") or o.type.lower() == "coolingtower:variablespeed:merkel"
+                                    "SetpointManager:Scheduled", "EnergyManagementSystem:Program")
+                 if o.name.startswith(("冰機建置系統", "CIB_Sec")) or o.type.lower() == "coolingtower:variablespeed:merkel"
                  or (o.tag or "").startswith("冰機建置系統：空調箱送風溫度")]
         for p in effective_pumps(cfg):
             if p.object_name:

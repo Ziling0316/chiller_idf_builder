@@ -416,13 +416,20 @@ def check_pumps_and_building(cfg: ProjectConfig, doc: IDFDocument, topo: Topolog
         role = ("二次冰水泵" if ps_mode else "冰水泵") if ps.role == "chw" else "冷卻水泵"
         if not ps.object_name:
             if ps_mode and ps.role == "chw":
-                out.append(Check("fail", G, role, "一次／二次泵要選冰水迴路上的冰水泵（它會移到需求端變成二次冰水泵）。",
-                                 "沒選的話，原本的泵浦會和每台冰機的一次冰水泵串在一起。"))
+                out.append(Check("fail", G, role, "建築檔冰水迴路上找不到冰水泵。",
+                                 "一次／二次泵會把它換成管子（二次泵不放進模擬）；找不到時原本的設定會和一次泵衝突。"))
             else:
                 out.append(Check("warn", G, f"{role}", "沒有指定要修改哪一台泵浦，這台泵浦會維持建築檔原本的設定。"))
             continue
         obj = doc.find_by_name(ps.object_name, PUMP_TYPES)
-        if obj is None:
+        if ps_mode and ps.role == "chw":
+            has_ems = any(o.fields and o.fields[0] == "CIB_SecPumpProgram" for o in doc.all("EnergyManagementSystem:Program"))
+            out.append(Check("pass" if has_ems else "warn", G, "二次冰水泵不放進模擬，耗電用公式算",
+                             (f"「{ps.object_name}」已換成一段管子；" if obj is None else "") +
+                             ("耗電由盤管冰水量加總套公式算（輸出變數 Secondary Chilled Water Pump Electricity Rate，記進 Pumps 電表）"
+                              if has_ems else "找不到盤管（冰水迴路需求端沒有設備），二次泵耗電沒辦法算"),
+                             "EnergyPlus 的 CommonPipe 會把二次泵的流量硬塞給盤管，盤管熱量多算好幾倍，所以二次泵不放進模擬。"))
+        elif obj is None:
             out.append(Check("fail", G, f"{role}", f"建築檔裡找不到「{ps.object_name}」。"))
             continue
         need = tot_chw if ps.role == "chw" else tot_cw
@@ -451,7 +458,7 @@ def check_pumps_and_building(cfg: ProjectConfig, doc: IDFDocument, topo: Topolog
                         if ps.role == "chw" else "請填原廠的冷凝器最低水量（送審資料只寫了流速上限 2.5 m/s）。")
                 out.append(Check("warn", G, f"{role}最低流量",
                                  "最低流量比例 = 0，表示泵浦可以降到零流量；EnergyPlus 不會因為流量太低讓冰機停機。", hint))
-        if ps.control_type == "Continuous":
+        if ps.control_type == "Continuous" and not (ps_mode and ps.role == "chw"):
             out.append(Check("info", G, f"{role} Pump Control Type",
                              "Continuous：迴路開著就一直轉，沒負載時也會耗電。"))
 

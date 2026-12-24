@@ -162,6 +162,21 @@ def analyze(df: pd.DataFrame, cfg: ProjectConfig, cs_map: Dict[str, CurveSet], p
             lvl = "pass" if fmin >= ps.min_flow_frac - 0.01 else "warn"
             out.append(Check(lvl, "模擬結果｜泵浦", f"泵浦「{name}」流量", f"冰機運轉時流量比例 {fmin:.2f}～{float(frac.max()):.2f}"
                              f"（設定最低 {ps.min_flow_frac:.2f}）"))
+    # ---------------- 二次冰水泵（公式算，不在模擬裡）
+    if "sec_pump_kg_s" in df and not df["sec_pump_kg_s"].isna().all():
+        sec = next((p for p in effective_pumps(cfg) if p.role == "chw"), None)
+        if sec is not None and sec.max_flow_m3s:
+            frac = df["sec_pump_kg_s"] / (sec.max_flow_m3s * 998.0)
+            run = frac > 0.001
+            if run.any():
+                kwh = float((df["sec_pump_w"].fillna(0) * df["dt_hr"]).sum()) / 1000
+                stats.setdefault("泵浦", {})["二次冰水泵（公式）盤管流量比例 中位數"] = round(float(frac[run].median()), 2)
+                stats["泵浦"]["二次冰水泵（公式）耗電 kWh"] = round(kwh, 1)
+                low = float((df.loc[run, "dt_hr"][frac[run] < sec.min_flow_frac]).sum())
+                out.append(Check("info", "模擬結果｜泵浦", "二次冰水泵（公式算）",
+                                 f"盤管冰水流量 = 設計流量的 {float(frac[run].min()):.2f}～{float(frac.max()):.2f}，"
+                                 f"其中 {low:.1f} h 低於最低流量比例 {sec.min_flow_frac:g}（耗電照最低流量算）；模擬期間耗電 {kwh:,.1f} kWh",
+                                 "二次泵不放進 EnergyPlus 的管路計算，耗電由盤管冰水量加總套公式算，已記進 Pumps 電表。"))
     return {"checks": out, "stats": stats, "on": ons}
 
 

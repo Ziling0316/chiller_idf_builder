@@ -787,15 +787,40 @@ def undo_primary_secondary(doc: IDFDocument) -> List[Tuple[str, str, str]]:
         for lp in doc.all("PlantLoop"):
             if doc.get_field(lp, "Common Pipe Simulation").strip().lower() == "commonpipe":
                 doc.set_field(lp, "Common Pipe Simulation", "")
+    # 新做法：二次泵被換成「冰機建置系統 冰水一次側入口管（原 xxx）」→ 換回一台變頻泵浦（設定之後照步驟 6 重寫）
+    prefix = f"{SECONDARY_PIPE}（原 "
+    for pipe in [o for o in doc.all("Pipe:Adiabatic") if o.name.startswith(prefix)]:
+        pump_name = pipe.name[len(prefix):].rstrip("）") or "Chilled Water Pump"
+        i_node, o_node = doc.get_field(pipe, "Inlet Node Name"), doc.get_field(pipe, "Outlet Node Name")
+        doc.new_object("Pump:VariableSpeed", {
+            "Name": pump_name, "Inlet Node Name": i_node, "Outlet Node Name": o_node,
+            "Design Maximum Flow Rate": "autosize", "Design Pump Head": 179352, "Design Power Consumption": "autosize",
+            "Motor Efficiency": 0.9, "Fraction of Motor Inefficiencies to Fluid Stream": 0.0,
+            "Coefficient 1 of the Part Load Performance Curve": 0, "Coefficient 2 of the Part Load Performance Curve": 1,
+            "Coefficient 3 of the Part Load Performance Curve": 0, "Coefficient 4 of the Part Load Performance Curve": 0,
+            "Design Minimum Flow Rate": 0, "Pump Control Type": "Intermittent"}, after=pipe, tag="冰機建置系統：還原冰水泵")
+        for b in doc.all("Branch"):
+            gs = _groups(b)
+            if any(n.lower() == pipe.name.lower() for _, n, _, _ in gs):
+                _set_groups(b, [("Pump:VariableSpeed", pump_name, i, o) if n.lower() == pipe.name.lower() else (t, n, i, o)
+                                for t, n, i, o in gs])
+        doc.remove(pipe)
+        log.append(("Pump:VariableSpeed", pump_name, "還原（之前輸出時換成管子的冰水泵）"))
+    remove_secondary_pump_ems(doc)
     return log
+
+
+def secondary_pipe_name(pump_name: str) -> str:
+    return f"{SECONDARY_PIPE}（原 {pump_name}）"
 
 
 def apply_primary_secondary(doc: IDFDocument, cfg, first: str, secondary_pump: str) -> List[Tuple[str, str, str, str]]:
     """
-    冰水迴路改成一次／二次泵：
-      PlantLoop：Common Pipe Simulation = CommonPipe（一次側、二次側水量各自決定，中間用共通管平衡）。
+    冰水迴路改成一次／二次泵（EnergyPlus 的做法）：
       每台冰機的冰水 Branch：冰機前面加一台定頻一次冰水泵（水量 = 冰機冰水量、揚程照步驟 6），冰機開它才開。
-      建築檔原本在供應端入口的冰水泵：移到需求端入口，當二次冰水泵；供應端入口換成一段管子。
+      二次冰水泵不放進模擬：EnergyPlus 的 CommonPipe 會把二次泵的流量硬塞給盤管節點，盤管水側熱量多算好幾倍，
+      所以建築檔原本在供應端入口的冰水泵換成一段管子；盤管的冰水量由盤管自己的控制器決定，多的水走需求端旁通管。
+      二次泵耗電用公式算（apply_secondary_pump_ems）。Common Pipe Simulation 清空（不用 CommonPipe）。
     回傳 (物件型式, 名稱, 欄位, 新值)。
     """
     out: List[Tuple[str, str, str, str]] = []
@@ -803,38 +828,28 @@ def apply_primary_secondary(doc: IDFDocument, cfg, first: str, secondary_pump: s
     lp = topo.chw_loop
     if lp is None:
         return out
-    doc.set_field(lp.obj, "Common Pipe Simulation", "CommonPipe")
-    out.append(("PlantLoop", lp.name, "Common Pipe Simulation", "CommonPipe（一次／二次泵）"))
-    # ---- 二次泵：從供應端入口移到需求端入口
+    doc.set_field(lp.obj, "Common Pipe Simulation", "")
+    out.append(("PlantLoop", lp.name, "Common Pipe Simulation", "無（二次泵不放進模擬，盤管自己決定冰水量）"))
+    # ---- 二次泵：供應端入口的冰水泵換成管子，泵浦物件刪掉
     pump = doc.find_by_name(secondary_pump, PUMP_TYPES) if secondary_pump else None
     if pump is not None:
-        sup_b = doc.get("Branch", lp.supply_branches[0]) if lp.supply_branches else None
-        dem_b = doc.get("Branch", lp.demand_branches[0]) if lp.demand_branches else None
-        if sup_b is not None and dem_b is not None and any(n.lower() == pump.name.lower() for _, n, _, _ in _groups(sup_b)):
-            gs = _groups(sup_b)
+        sup_b = next((doc.get("Branch", bn) for bn in lp.supply_branches
+                      if doc.get("Branch", bn) is not None
+                      and any(n.lower() == pump.name.lower() for _, n, _, _ in _groups(doc.get("Branch", bn)))), None)
+        if sup_b is not None:
+            pipe = secondary_pipe_name(pump.name)
             new_gs = []
-            for t, n, i_node, o_node in gs:
+            for t, n, i_node, o_node in _groups(sup_b):
                 if n.lower() == pump.name.lower():
-                    for o in doc.all("Pipe:Adiabatic"):
-                        if o.name.lower() == SECONDARY_PIPE.lower():
-                            doc.remove(o)
-                    doc.new_object("Pipe:Adiabatic", {"Name": SECONDARY_PIPE, "Inlet Node Name": i_node, "Outlet Node Name": o_node},
-                                   after=pump, tag="冰機建置系統：冰水泵移到需求端（二次泵）後，供應端入口改成一段管子")
-                    new_gs.append(("Pipe:Adiabatic", SECONDARY_PIPE, i_node, o_node))
+                    doc.new_object("Pipe:Adiabatic", {"Name": pipe, "Inlet Node Name": i_node, "Outlet Node Name": o_node},
+                                   after=pump, tag="冰機建置系統：二次冰水泵不放進模擬，供應端入口改成一段管子")
+                    new_gs.append(("Pipe:Adiabatic", pipe, i_node, o_node))
                 else:
                     new_gs.append((t, n, i_node, o_node))
             _set_groups(sup_b, new_gs)
-            dg = _groups(dem_b)
-            new_node = SECONDARY_OUT
-            t0, n0, i0, o0 = dg[0]
-            first_obj = doc.find_by_name(n0, [t0])
-            if first_obj is not None:
-                _replace_node(doc, first_obj, i0, new_node, "inlet")
-            doc.set_field(pump, "Inlet Node Name", i0)
-            doc.set_field(pump, "Outlet Node Name", new_node)
-            _set_groups(dem_b, [(pump.type, pump.name, i0, new_node), (t0, n0, new_node, o0)] + dg[1:])
-            out.append((pump.type, pump.name, "位置", f"移到需求端 {dem_b.name} 最前面（二次冰水泵）"))
-            out.append(("Pipe:Adiabatic", SECONDARY_PIPE, "整個物件", f"新增，放在供應端 {sup_b.name}（原本冰水泵的位置）"))
+            doc.remove(pump)
+            out.append((pump.type, pump.name, "整個物件", "刪除（二次冰水泵不放進模擬，耗電用公式算）"))
+            out.append(("Pipe:Adiabatic", pipe, "整個物件", f"新增，放在供應端 {sup_b.name}（原本冰水泵的位置）"))
     # ---- 一次泵：每台冰機前面一台
     for u in cfg.units:
         name = u.name.strip()
@@ -865,3 +880,113 @@ def apply_primary_secondary(doc: IDFDocument, cfg, first: str, secondary_pump: s
                         f"新增：{u.user.chw_lpm:,.0f} LPM、揚程 {u.chp_head_m:g} m、耗電 {power / 1000:.1f} kW（總效率 {cfg.pump_eff:g}）"))
             break
     return out
+
+
+
+# ====================================================================== 二次泵耗電（公式）
+EMS_PREFIX = "CIB_Sec"            # EMS 名稱只能用英數字
+SEC_POWER_VAR = "Secondary Chilled Water Pump Electricity Rate"
+SEC_FLOW_VAR = "Secondary Chilled Water Pump Mass Flow Rate"
+EMS_TYPES = ["EnergyManagementSystem:Sensor", "EnergyManagementSystem:Program", "EnergyManagementSystem:ProgramCallingManager",
+             "EnergyManagementSystem:GlobalVariable", "EnergyManagementSystem:OutputVariable",
+             "EnergyManagementSystem:MeteredOutputVariable"]
+
+
+def remove_secondary_pump_ems(doc: IDFDocument) -> None:
+    for o in list(doc.all(*EMS_TYPES)):
+        if o.fields and (o.fields[0].startswith(EMS_PREFIX) or o.fields[0] in (SEC_POWER_VAR, SEC_FLOW_VAR)):
+            doc.remove(o)
+
+
+def demand_coil_inlets(doc: IDFDocument, first: str) -> List[Tuple[str, str]]:
+    """冰水迴路需求端上，除了管子、泵浦以外的設備（盤管）的冰水入口節點：[(設備名稱, 入口節點)]。"""
+    topo = analyze(doc, first)
+    lp = topo.chw_loop
+    out = []
+    if lp is None:
+        return out
+    for bn in lp.demand_branches:
+        b = doc.get("Branch", bn)
+        if b is None:
+            continue
+        for t, n, i_node, _ in _groups(b):
+            tl = t.lower()
+            if tl.startswith("pipe:") or tl in {x.lower() for x in PUMP_TYPES}:
+                continue
+            out.append((n, i_node))
+    return out
+
+
+def apply_secondary_pump_ems(doc: IDFDocument, cfg, first: str, ps) -> List[Tuple[str, str, str, str]]:
+    """
+    二次冰水泵耗電用公式算（EnergyPlus EMS，不影響管路流量）：
+      流量 = 冰水迴路需求端所有盤管的冰水流量加總（盤管自己決定）
+      流量比例 f = 流量 ÷ 設計流量，低於最低流量比例時用最低流量比例（變頻器有最低轉速，多的水走旁通）
+      耗電 = 設計耗電 × (c1 + c2·f + c3·f² + c4·f³)；沒有盤管要水時 = 0
+    輸出變數：Secondary Chilled Water Pump Electricity Rate [W]、Secondary Chilled Water Pump Mass Flow Rate [kg/s]，
+    耗電也記進 Electricity:Facility 與 Pumps:Electricity 電表。
+    """
+    remove_secondary_pump_ems(doc)
+    coils = demand_coil_inlets(doc, first)
+    if not coils or not ps or not ps.max_flow_m3s or not ps.power_w:
+        return []
+    out = []
+    objs: List[IDFObject] = []
+    sensors = []
+    for k, (name, node) in enumerate(coils, 1):
+        sn = f"{EMS_PREFIX}F{k}"
+        sensors.append(sn)
+        objs.append(IDFObject(type="EnergyManagementSystem:Sensor", fields=[sn, node, "System Node Mass Flow Rate"],
+                              pre="\n", modified=True, tag=f"冰機建置系統：二次泵公式｜{name} 冰水流量"))
+    m_des = ps.max_flow_m3s * 998.0
+    c = [float(x) for x in ps.coeffs]
+    fmin = max(0.0, float(ps.min_flow_frac or 0.0))
+    # EnergyPlus 的欄位最多 100 個字元：流量加總分好幾行寫
+    lines = [f"SET {EMS_PREFIX}Flow = 0"]
+    for k in range(0, len(sensors), 4):
+        lines.append(f"SET {EMS_PREFIX}Flow = {EMS_PREFIX}Flow + " + " + ".join(sensors[k:k + 4]))
+    lines += [
+             f"IF {EMS_PREFIX}Flow > 0.001",
+             f"SET {EMS_PREFIX}Frac = {EMS_PREFIX}Flow / {m_des:.4f}",
+             f"IF {EMS_PREFIX}Frac < {fmin:.4f}",
+             f"SET {EMS_PREFIX}Frac = {fmin:.4f}",
+             "ENDIF",
+             f"SET {EMS_PREFIX}F2 = {EMS_PREFIX}Frac * {EMS_PREFIX}Frac",
+             f"SET {EMS_PREFIX}F3 = {EMS_PREFIX}F2 * {EMS_PREFIX}Frac",
+             f"SET {EMS_PREFIX}Curve = {c[0]:.6g} + {c[1]:.6g} * {EMS_PREFIX}Frac",
+             f"SET {EMS_PREFIX}Curve = {EMS_PREFIX}Curve + {c[2]:.6g} * {EMS_PREFIX}F2 + {c[3]:.6g} * {EMS_PREFIX}F3",
+             f"SET {EMS_PREFIX}Power = {ps.power_w:.2f} * {EMS_PREFIX}Curve",
+             "ELSE",
+             f"SET {EMS_PREFIX}Power = 0",
+             "ENDIF",
+             f"SET {EMS_PREFIX}Energy = {EMS_PREFIX}Power * SystemTimeStep * 3600"]
+    objs += [
+        IDFObject(type="EnergyManagementSystem:GlobalVariable",
+                  fields=[f"{EMS_PREFIX}Flow", f"{EMS_PREFIX}Frac", f"{EMS_PREFIX}F2", f"{EMS_PREFIX}F3", f"{EMS_PREFIX}Curve",
+                          f"{EMS_PREFIX}Power", f"{EMS_PREFIX}Energy"],
+                  pre="\n", modified=True, tag="冰機建置系統：二次泵公式｜變數"),
+        IDFObject(type="EnergyManagementSystem:Program", fields=[f"{EMS_PREFIX}PumpProgram"] + lines, pre="\n",
+                  modified=True, tag="冰機建置系統：二次泵耗電 = 設計耗電 × 耗電曲線(流量比例)，流量 = 盤管冰水量加總"),
+        IDFObject(type="EnergyManagementSystem:ProgramCallingManager",
+                  fields=[f"{EMS_PREFIX}PumpManager", "EndOfSystemTimestepBeforeHVACReporting", f"{EMS_PREFIX}PumpProgram"],
+                  pre="\n", modified=True, tag="冰機建置系統：二次泵公式｜每個系統時間步計算"),
+        IDFObject(type="EnergyManagementSystem:OutputVariable",
+                  fields=[SEC_POWER_VAR, f"{EMS_PREFIX}Power", "Averaged", "SystemTimestep", "", "W"],
+                  pre="\n", modified=True, tag="冰機建置系統：二次泵耗電輸出"),
+        IDFObject(type="EnergyManagementSystem:OutputVariable",
+                  fields=[SEC_FLOW_VAR, f"{EMS_PREFIX}Flow", "Averaged", "SystemTimestep", "", "kg/s"],
+                  pre="\n", modified=True, tag="冰機建置系統：二次泵流量輸出"),
+        IDFObject(type="EnergyManagementSystem:MeteredOutputVariable",
+                  fields=[f"{EMS_PREFIX}PumpEnergy", f"{EMS_PREFIX}Energy", "SystemTimestep", "", "Electricity", "Plant",
+                          "Pumps", "", "J"],
+                  pre="\n", modified=True, tag="冰機建置系統：二次泵耗電記進電表（Pumps）"),
+    ]
+    for o in objs:
+        doc.objects.append(o)
+    out.append(("EnergyManagementSystem:Program", f"{EMS_PREFIX}PumpProgram", "整個物件",
+                f"新增：二次泵耗電公式（設計耗電 {ps.power_w / 1000:.1f} kW、設計流量 {ps.max_flow_m3s / LPM_TO_M3S_:,.0f} LPM、"
+                f"最低流量比例 {fmin:g}，流量 = {len(coils)} 個盤管的冰水量加總）"))
+    return out
+
+
+LPM_TO_M3S_ = 1.0 / 60000.0

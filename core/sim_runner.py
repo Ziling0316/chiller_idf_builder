@@ -217,9 +217,12 @@ def run_check(eplus_dir: str, idf_text: str, idd: IDD, epw: str, period: tuple, 
               towers: List[str], setpoint_nodes: List[str], work_dir: Path,
               on_progress: Optional[Callable[[int], None]] = None, timeout_s: int = 3600) -> SimResult:
     """步驟五的模擬檢查：跑一段氣象檔，記錄冰機、泵浦、冷卻水塔。"""
+    variables = output_variables(chillers, pumps, towers, setpoint_nodes)
+    if "CIB_SecPumpProgram" in idf_text:          # 一次／二次泵：二次泵耗電用公式算（EMS 輸出變數）
+        variables += [["Secondary Chilled Water Pump Electricity Rate", "EMS", "sec_pump_w"],
+                      ["Secondary Chilled Water Pump Mass Flow Rate", "EMS", "sec_pump_kg_s"]]
     return run_job(eplus_dir, prepare_check_idf(idf_text, idd, epw, period), epw,
-                   output_variables(chillers, pumps, towers, setpoint_nodes), work_dir, [3], "check",
-                   on_progress, timeout_s)
+                   variables, work_dir, [3], "check", on_progress, timeout_s)
 
 
 def check_inputs_for_topology(topo: Topology):
