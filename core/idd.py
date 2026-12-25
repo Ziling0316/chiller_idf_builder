@@ -167,7 +167,7 @@ OBJECTS_USED = [
     "AvailabilityManager:LowTemperatureTurnOff", "OutdoorAir:Node",
     "Pump:VariableSpeed", "Pump:ConstantSpeed", "HeaderedPumps:VariableSpeed", "HeaderedPumps:ConstantSpeed",
     "Branch", "BranchList", "PlantLoop", "CondenserLoop", "Pipe:Adiabatic",
-    "EnergyManagementSystem:Sensor", "EnergyManagementSystem:Program", "EnergyManagementSystem:ProgramCallingManager",
+    "EnergyManagementSystem:Sensor", "EnergyManagementSystem:Actuator", "EnergyManagementSystem:Program", "EnergyManagementSystem:ProgramCallingManager",
     "EnergyManagementSystem:GlobalVariable", "EnergyManagementSystem:OutputVariable", "EnergyManagementSystem:MeteredOutputVariable",
     "PlantEquipmentList", "CondenserEquipmentList",
     "CoolingTower:SingleSpeed", "CoolingTower:TwoSpeed", "CoolingTower:VariableSpeed",

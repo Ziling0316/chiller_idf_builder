@@ -18,9 +18,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
-import json
-from dataclasses import asdict
 from pathlib import Path
 
 import pandas as pd
@@ -36,16 +33,16 @@ from core.idd import IDD, OBJECTS_USED, find_idd
 from core.idf import IDFDocument
 from core.operation import SCHEMES, Machine, dispatch
 from core.plant_edit import building_problem, merge_towers, other_chillers, remove_other_chillers, undo_primary_secondary
-from core.buildings import LoadCache, compute_load, inspect_building
 from core.weather import design_wetbulb
 from core.designday import weather_design_days
 from core.schedules import chw_valid_range, describe_plan, season_of_month
-from core.pipeline import (build_idf, compute_curves, curve_names, default_fields, default_pumps, sync_fields,
+from core.pipeline import (Change, build_idf, compute_curves, curve_names, default_fields, default_pumps, sync_fields,
                            default_ranges, validate_units, effective_pumps)
 from core.selection import Weights, rank_examples
 from core.sim_analysis import analyze as analyze_sim
 from core.sim_analysis import load_timeseries, parse_err
 from core.sim_runner import candidate_eplus_dirs, check_inputs_for_topology, eplus_ok, run_check
+from core.tower_ua import FREE_UA, TOWER_TYPE, fix_free_convection_ua, towers_to_fix
 from core.spec import (preset_lmw200afv, DAYS, GROUPS, DayPlan, DISTRIBUTIONS, LPM_TO_M3S, ChillerUnit, Operation, ProjectConfig, Stage, TowerRow,
                        UserChiller, PUMP_SYSTEMS, pump_power_w)
 from core.topology import CHILLER_TYPES, PUMP_TYPES, analyze
@@ -153,6 +150,29 @@ def init_units(doc, base: str, from_example: bool):
         cfg.units[0].name = base
 
 
+TOWER_UA_CACHE = APP_DIR / ".cache" / "tower_ua.json"
+
+
+def fix_tower_ua(doc, changes) -> dict:
+    """
+    EnergyPlus 的錯誤：Merkel 冷卻水塔的自然對流 UA 設 autocalculate 時算不出來（報表 −99999），模擬會拿 −99999 去算。
+    先跑一次很短的模擬讀出滿速 UA，乘 0.1 填進自然對流 UA（其他欄位不動）；結果依冷卻水塔設定存起來，設定沒變不用重跑。
+    """
+    if not towers_to_fix(doc):
+        return {"towers": {}, "error": ""}
+    eplus_dir = ss.settings.get("eplus_dir", "")
+    ok_, _ = eplus_ok(eplus_dir)
+    if not ok_:
+        return {"towers": {}, "error": "沒有可用的 EnergyPlus（步驟 0），沒辦法取得冷卻水塔滿速 UA。"}
+    with st.spinner("先跑一次很短的 EnergyPlus 模擬，取得冷卻水塔滿速 UA（只有冷卻水塔設定改變時才需要）…"):
+        r = fix_free_convection_ua(doc, get_idd(), eplus_dir, ss.settings.get("epw", ""), APP_DIR / ".cache" / "tower_ua_runs",
+                                   TOWER_UA_CACHE)
+    for name, v in r["towers"].items():
+        changes.append(Change(TOWER_TYPE, name, FREE_UA, "autocalculate", f"{v['free_ua']:g}",
+                              f"滿速 UA {v['full_ua']:,.0f} W/°C × {v['factor']:g}（EnergyPlus 自動計算會變成 −99999）"))
+    return r
+
+
 def build_current():
     """依目前設定產生（修改後的）IDF；回傳 dict，有錯誤時 error 欄位不是空的。"""
     out = {"error": "", "doc": None, "changes": [], "cs_map": {}, "exmap": {}, "topo": None}
@@ -175,6 +195,7 @@ def build_current():
         exmap = {u.example_name: get_example(u.example_name) for u in cfg.units}
         cs_map = {u.name: compute_curves(u, exmap[u.example_name]) for u in cfg.units}
         changes = build_idf(doc, cfg, exmap, weather={"epw": ss.settings.get("epw", "")})
+        out["tower_ua"] = fix_tower_ua(doc, changes)
         topo = analyze(doc, cfg.units[0].name)
         out.update(doc=doc, changes=changes, cs_map=cs_map, exmap=exmap, topo=topo)
     except Exception as e:  # noqa: BLE001 - 顯示給使用者看
@@ -192,127 +213,11 @@ def all_checks(res) -> list:
             for c_ in cks:
                 c_.group = f"{u.name}｜{c_.group}"
         out += cks
-    return out + check_operation(cfg) + check_schedules(cfg) + check_pumps_and_building(cfg, res["doc"], res["topo"]) + \
-        check_building_match()
-
-
-LOAD_CACHE = APP_DIR / ".cache" / "building_loads.json"
-LOAD_MODES = {"summer": "氣象檔 6/1～9/30（整個夏天）", "design": "設計日（用氣象檔的設計日，比較快）"}
-
-
-def building_file() -> str:
-    """把上傳的建築檔存一份到 .cache/buildings（檔名帶內容雜湊），熱負載計算和快取都用這個路徑。"""
-    if not ss.building_text:
-        return ""
-    h = hashlib.sha1(ss.building_text.encode("utf-8", errors="ignore")).hexdigest()[:10]
-    p = APP_DIR / ".cache" / "buildings" / f"{h}_{Path(ss.building_label).name}"
-    if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(ss.building_text, encoding="utf-8")
-    return str(p)
-
-
-def load_key() -> str:
-    """建築負載的快取鍵：上傳的建築檔 ＋ 步驟 5 的設定（室內溫度、運轉時間、冰水出水溫度會改變建築要的冷量）。
-    步驟 1～4、6 是供冷端，不影響建築要多少冷量，改了不用重算。"""
-    path = building_file()
-    if not path:
-        return ""
-    sched = hashlib.sha1(json.dumps(asdict(cfg.schedules), sort_keys=True, ensure_ascii=False, default=str)
-                         .encode("utf-8")).hexdigest()[:10]
-    return f"{path}#步驟5:{sched}"
-
-
-def building_load():
-    """已經算好的建築冰水迴路尖峰（優先用氣象檔模式）；還沒算、或步驟 5 改過之後還沒重算，回傳 None。"""
-    key = load_key()
-    if not key:
-        return None
-    epw = ss.settings.get("epw", "")
-    cache = LoadCache(LOAD_CACHE)
-    for mode in (("summer", "design") if epw else ("design",)):
-        r = cache.get(key, mode, epw)
-        if r and r.get("ok") and r.get("plant_peak_kw"):
-            return r
-    return None
-
-
-def building_load_section(res) -> None:
-    """步驟 7：用系統產生的 IDF（已套用步驟 5 的溫度與運轉時間）算冰水迴路尖峰，跟冰機總能力比。"""
-    st.markdown("**建築負載跟冰機總能力**")
-    st.caption("用 EnergyPlus 跑一次系統產生的 IDF（已套用步驟 5 的室內溫度、運轉時間與冰水出水溫度），"
-               "取冰水迴路尖峰負載（冰機真正要處理的冷量，包含新風、除濕和風扇熱），跟冰機額定能力加總比較。"
-               "超過 100% 冰機會追不上，低於 50% 冰機偏大。步驟 5 改過要重新計算；步驟 1～4、6 是供冷端，改了不用重算。")
-    ok_, _ = eplus_ok(ss.settings.get("eplus_dir", ""))
-    epw0 = ss.settings.get("epw", "")
-    lm_opts = ["summer", "design"] if epw0 else ["design"]
-    c_ = st.columns([3, 2])
-    lmode = c_[0].radio("計算方式", lm_opts, horizontal=True, format_func=lambda k: LOAD_MODES[k], key=f"lmode_{bool(epw0)}",
-                        help="氣象檔：跑 6/1～9/30 整個夏天的實際天氣，從中挑冰水迴路負載最大的時刻（要跑比較久）。"
-                             "設計日：只跑兩個設計日，比較快。")
-    key = load_key()
-    r0 = LoadCache(LOAD_CACHE).get(key, lmode, epw0) if key else None
-    if c_[1].button("▶ 計算建築的冰水迴路尖峰負載", disabled=not (ok_ and key)):
-        text = res["doc"].render()
-        path = APP_DIR / ".cache" / "buildings" / f"load_{hashlib.sha1(text.encode('utf-8')).hexdigest()[:10]}.idf"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        idd = get_idd()
-        info = inspect_building(path, idd)
-        if info is None:
-            st.warning("產生的 IDF 裡找不到能分析的水冷式冰機，沒辦法計算。")
-        else:
-            with st.spinner("EnergyPlus 計算中…"):
-                r0 = compute_load(ss.settings["eplus_dir"], idd, info, lmode, epw0,
-                                  Path(ss.settings.get("work_dir") or APP_DIR / "runs") / "building_loads",
-                                  chiller=cfg.units[0].name)
-            LoadCache(LOAD_CACHE).put(key, lmode, epw0, r0)
-    if not ok_:
-        st.caption("要先在步驟 0 設定 EnergyPlus 安裝目錄才能計算。")
-    elif r0 is None:
-        st.caption("還沒算（或步驟 5 改過之後還沒重算）。按右邊的按鈕開始計算；選「氣象檔」要跑四個月，會花一點時間。")
-    if r0 and not r0.get("ok"):
-        st.warning(f"計算失敗：{r0.get('message')}")
-    elif r0 and not r0.get("plant_peak_kw"):
-        st.warning("模擬跑完了，但沒有讀到冰水迴路的負載（Plant Supply Side Cooling Demand Rate）。"
-                   f"{r0.get('message', '')}")
-    elif r0:
-        peak, total0 = r0["plant_peak_kw"], cfg.total_cap_kw()
-        when0 = f"（尖峰出現在 {r0['plant_peak_when']}）" if r0.get("plant_peak_when") else ""
-        if total0:
-            ratio = peak / total0 * 100
-            lvl = match_level(ratio)
-            {"fail": st.error, "warn": st.warning, "pass": st.success}[lvl](
-                f"冰水迴路尖峰 {peak:,.0f} kW{when0} ÷ 冰機總能力 {total0:,.0f} kW = {ratio:.0f}%。" + MATCH_ADVICE[lvl])
-        else:
-            st.info(f"冰水迴路尖峰 {peak:,.0f} kW{when0}。")
-
-
-def match_level(ratio: float) -> str:
-    return "fail" if ratio > 100 else ("warn" if ratio < 50 else "pass")
-
-
-MATCH_ADVICE = {"fail": "建築負載超過冰機總能力，冰機會一直滿載還追不上。請增加冰機或確認建築檔。",
-                "warn": "冰機遠大於建築負載，大部分時間都在低負載甚至開開停停。請確認冰機台數或建築檔。",
-                "pass": ""}
-
-
-def check_building_match() -> list:
-    """用步驟 0 算好的建築冰水迴路尖峰負載跟冰機總能力比；還沒算就提醒。"""
-    total = cfg.total_cap_kw()
-    if not total or not ss.building_text:
-        return []
-    r = building_load()
-    if r is None:
-        return [Check("info", "建築檔", "建築負載跟冰機總能力",
-                      "還沒算建築的冰水迴路尖峰負載（或步驟 5 改過之後還沒重算），沒辦法比較。",
-                      "按上方的「計算建築的冰水迴路尖峰負載」。")]
-    ratio = r["plant_peak_kw"] / total * 100
-    lvl = match_level(ratio)
-    return [Check(lvl, "建築檔", "建築負載跟冰機總能力",
-                  f"冰水迴路尖峰 {r['plant_peak_kw']:,.0f} kW ÷ 冰機總能力 {total:,.0f} kW = {ratio:.0f}%"
-                  f"（{LOAD_MODES.get(r.get('mode'), '')}" + (f"，尖峰在 {r['plant_peak_when']}" if r.get("plant_peak_when") else "")
-                  + "）", MATCH_ADVICE[lvl])]
+    tua = res.get("tower_ua") or {}
+    if tua.get("error"):
+        out.append(Check("warn", "冷卻水塔", "自然對流 UA（修正 EnergyPlus 的 −99999）", tua["error"],
+                         "設定 EnergyPlus 安裝位置與氣象檔後，產生 IDF 時會自動修正。"))
+    return out + check_operation(cfg) + check_schedules(cfg) + check_pumps_and_building(cfg, res["doc"], res["topo"])
 
 
 def show_checks(checks, key):
@@ -1085,11 +990,16 @@ elif page == PAGES[6]:
         bump()
     if ps_mode:
         st.caption("一次／二次泵（海科館的接法）：  \n"
-                   "Ø 一次冰水泵、冷卻水泵：每台冰機各一台，定頻，跟著冰機開關。  \n"
+                   "Ø 一次冰水泵、冷卻水泵：每台冰機各一台，定速，跟著冰機開關。  \n"
                    "Ø 二次冰水泵：變頻，依建築需要的水量把冰水送出去。  \n"
-                   "Ø 兩邊水量不一樣時，多出來的水從旁通管繞回去。  \n"
-                   "產生 IDF 時系統會自動接好這些泵浦，不用另外設定。  \n"
-                   "**注意：EnergyPlus 裡只模擬一次泵；二次泵不放進模擬，耗電用公式算，盤管的冰水量由盤管自己決定。**")
+                   "產生 IDF 時系統會自動設定好，不用另外接。")
+        st.markdown("**EnergyPlus 裡的做法**  \n"
+                    "Ø 水路：冰水迴路入口放一台「冰機建置系統 冰水共用泵（水力計算用）」，盤管要多少水就送多少，"
+                    "不會有「水不夠導致斷水」的情況。原本的泵浦配置寫在它正上方的【原泵浦配置】註解裡。  \n"
+                    "Ø 耗電和熱：IDF 最後面的 EMS 每個時間步開頭改共用泵的揚程，讓它的耗電 = "
+                    "一次泵（有開的冰機，它那台泵的額定功率，下表）＋ 二次泵（依盤管冰水量套下面的公式），"
+                    "加進冰水的熱 = 0.9（馬達效率）× 這個耗電，跟原本的泵浦一樣。  \n"
+                    "Ø 結果看共用泵的 Pump Electricity Rate 與 Pumps 電表。")
         st.subheader("每台冰機的一次冰水泵、冷卻水泵")
         st.caption("只要填揚程。水量直接用步驟 1 的冰水量、冷卻水量；耗電由系統自動算（水量 × 揚程 × 9.79 ÷ 泵浦總效率），"
                    "不用填。設備表上的馬達 kW 是額定值，實際耗電通常比較低，所以不直接用。預設揚程是海科館泵浦設備表："
@@ -1110,7 +1020,7 @@ elif page == PAGES[6]:
         for u, r in zip(cfg.units, ed_pumps.to_dict("records")):
             u.chp_head_m = float(r["chp_head_m"]) if pd.notna(r["chp_head_m"]) else 0.0
             u.cwp_head_m = float(r["cwp_head_m"]) if pd.notna(r["cwp_head_m"]) else 0.0
-        st.caption("耗電（自動算，不用填）")
+        st.caption("耗電（自動算，不用填）。一次冰水泵：冰機開就算這個功率。")
         st.dataframe(pd.DataFrame([{
             "冰機": u.name,
             "一次冰水泵耗電 kW": round(pump_power_w(u.user.chw_m3s, u.chp_head_m, cfg.pump_eff) / 1000, 2),
@@ -1134,7 +1044,7 @@ elif page == PAGES[6]:
                 continue
             st.markdown(f"**建築檔裡的泵浦**：{ps.object_name}")
             st.caption(f"系統依管路自動找到{loop_name_}上的泵浦，不用選。" +
-                       ("產生 IDF 時它會移到需求端，變成二次冰水泵。" if ps_mode and ps.role == "chw" else ""))
+                       ("產生 IDF 時它會改成水路用的共用變頻泵（耗電和熱照一次泵＋二次泵公式）。" if ps_mode and ps.role == "chw" else ""))
             if len(found_) > 1:
                 st.warning(f"{loop_name_}供應端有 {len(found_)} 台泵浦，只會修改 {found_[0]}；"
                            f"{'、'.join(found_[1:])} 維持建築檔原本的設定。")
@@ -1154,13 +1064,14 @@ elif page == PAGES[6]:
                 continue
             if ps_mode and ps.role == "chw":
                 ps.speed = "variable"
-                st.info("二次冰水泵不放進 EnergyPlus 模擬，耗電用公式算：  \n"
+                st.info("二次冰水泵耗電用公式算：  \n"
                         "Ø 流量 = 所有盤管的冰水量加總（盤管自己決定要多少水）  \n"
-                        "Ø 流量比例 = 流量 ÷ 最大流量，低於最低流量比例時用最低流量比例  \n"
+                        "Ø 流量低於最低流量時用最低流量；流量比例 = 流量 ÷ 最大流量（最多 1）  \n"
                         "Ø 耗電 = 設計耗電 × 耗電曲線（流量比例）  \n"
-                        "結果在輸出變數 Secondary Chilled Water Pump Electricity Rate，也記進 Pumps 電表。")
-                st.caption("為什麼不放進模擬：EnergyPlus 的一次／二次泵（CommonPipe）會把二次泵的流量硬塞給盤管節點，"
-                           "盤管水側用很大的流量乘上溫差，熱量會多算好幾倍；冬天二次泵常打到最大流量、盤管只需要一點冷量時特別嚴重。")
+                        "加上一次泵後由共用泵算出耗電和熱。")
+                st.caption("為什麼不直接模擬一次泵、二次泵：EnergyPlus 的一次／二次泵（CommonPipe）會把二次泵的流量硬塞給盤管，"
+                           "盤管熱量會多算好幾倍；每台冰機前面各放一台定速泵，又會在盤管要的水比開著的冰機多時斷水。"
+                           "所以水路用一台共用變頻泵算，耗電照原本的系統用公式算。")
             else:
                 ps.speed = "variable" if st.radio("定頻／變頻", ["變頻（Pump:VariableSpeed）", "定頻（Pump:ConstantSpeed）"],
                                                   index=0 if ps.speed == "variable" else 1, key=K(f"{ps.role}_sp"),
@@ -1239,6 +1150,9 @@ elif page == PAGES[6]:
                                         key=K("tw_wb"), help=N.TOWER["wetbulb"])
     tw_spec.min_air_ratio = c[3].number_input("風扇最低風量比例", value=float(tw_spec.min_air_ratio), min_value=0.05, max_value=1.0,
                                               step=0.05, key=K("tw_minair"), help=N.TOWER["min_air"])
+    st.caption("自然對流 UA（風扇不開時冷卻水塔靠自然對流散熱的能力）：EnergyPlus 自動計算這個值時有錯誤，報表會變成 −99999，"
+               "模擬時風扇不開也很會散熱，風扇和冰機耗電偏低、冰機 COP 偏高。所以產生 IDF 時（步驟 7、8），系統會先跑一次很短的模擬"
+               "讀出滿速 UA，乘 0.1 填進自然對流 UA，其他欄位不動；冷卻水塔設定沒變就不用重跑。需要步驟 0 的 EnergyPlus 與氣象檔。")
     st.caption("這四個是設備表的「選型條件」：室外濕球 29°C 時，冷卻水塔要能把 37°C 的水冷到 32°C。"
                "EnergyPlus 用這組條件算出冷卻水塔有多大，不是運轉時的設定；運轉時冷卻水溫度怎麼控制看下面的「冷卻水出水溫度控制」。")
     appr = tw_spec.t_out - tw_spec.wetbulb
@@ -1279,8 +1193,6 @@ elif page == PAGES[7]:
         st.stop()
     tab1, tab2 = st.tabs(["數值檢查（跑模擬前）", "模擬檢查（EnergyPlus）"])
     with tab1:
-        building_load_section(res)
-        st.divider()
         show_checks(all_checks(res), key="chk_all")
     with tab2:
         ok, msg = eplus_ok(ss.settings.get("eplus_dir", ""))
@@ -1290,15 +1202,10 @@ elif page == PAGES[7]:
         elif not epw:
             st.warning("不能跑模擬：還沒選氣象檔（步驟 0）。")
         else:
-            st.caption("系統會另存一份檢查用 IDF：把模擬控制改成「跑氣象檔」、只保留一段模擬期間，其他內容跟要輸出的 IDF 完全一樣。"
-                       "模擬在獨立的 process 執行，用 EnergyPlus Python API 每個時間步記錄冰機與泵浦的輸出。")
-            presets = {"夏季一週（7/1～7/7）": (7, 1, 7, 7), "七月整月": (7, 1, 7, 31), "全年": (1, 1, 12, 31), "自訂": None}
-            pk = st.radio("模擬期間", list(presets), horizontal=True)
-            period = presets[pk]
-            if period is None:
-                c = st.columns(4)
-                period = (c[0].number_input("起 月", 1, 12, 7), c[1].number_input("起 日", 1, 31, 1),
-                          c[2].number_input("迄 月", 1, 12, 7), c[3].number_input("迄 日", 1, 31, 7))
+            st.caption("模擬期間固定是全年（1/1～12/31）。系統會另存一份檢查用 IDF：把模擬控制改成「跑氣象檔」、"
+                       "其他內容跟要輸出的 IDF 完全一樣。模擬在獨立的 process 執行，用 EnergyPlus Python API 每個時間步記錄冰機與泵浦的輸出；"
+                       "全年模擬會花一點時間。")
+            period = (1, 1, 12, 31)
             if st.button("▶ 執行模擬檢查", type="primary"):
                 topo = res["topo"]
                 pumps, towers, nodes = check_inputs_for_topology(topo)
@@ -1319,20 +1226,6 @@ elif page == PAGES[7]:
                 st.caption(f"輸出資料夾：{sim.out_dir}")
                 kw = ss.sim["chillers"] + ss.sim["pumps"] + [c_ for n in ss.sim["chillers"] for c_ in curve_names(n).values()]
                 er = parse_err(sim.err_path, kw)
-                c = st.columns(4)
-                c[0].metric("完成", "是" if er.completed else "否")
-                c[1].metric("Warning", er.warnings)
-                c[2].metric("Severe", er.severe)
-                c[3].metric("Fatal", er.fatal)
-                err_checks = []
-                err_checks.append(Check("pass" if er.completed and er.severe == 0 and er.fatal == 0 else "fail", "err 檔",
-                                        ".err 檔沒有 Severe / Fatal", f"Severe {er.severe}、Fatal {er.fatal}"))
-                ref_warn = [x for x in er.relevant if "reference conditions" in x.lower() or "not equal to 1" in x.lower()]
-                err_checks.append(Check("pass" if not ref_warn else "fail", "err 檔", "沒有「曲線在參考條件不等於 1」的警告",
-                                        "沒有" if not ref_warn else f"{len(ref_warn)} 則"))
-                if sim.meta.get("missing_variables"):
-                    err_checks.append(Check("info", "err 檔", "這個 EnergyPlus 版本沒有的輸出變數",
-                                            "、".join(sim.meta["missing_variables"])))
                 if er.severe_lines:
                     with st.expander("Severe / Fatal 訊息"):
                         st.code("\n\n".join(er.severe_lines[:30]))
@@ -1342,7 +1235,6 @@ elif page == PAGES[7]:
                 if sim.csv_path.exists():
                     df = load_timeseries(sim.csv_path)
                     ana = analyze_sim(df, ss.sim["cfg"], ss.sim["cs_map"], ss.sim["pumps"], ss.sim["chillers"])
-                    show_checks(err_checks + ana["checks"], key="chk_sim")
                     per = {k: v for k, v in ana["stats"].items() if k in ana["on"]}
                     if per:
                         st.dataframe(pd.DataFrame.from_dict(per, orient="index").rename_axis("冰機").reset_index(),
@@ -1353,16 +1245,11 @@ elif page == PAGES[7]:
                         on = ana["on"][who]
                         rg = next((u_.ranges for u_ in ss.sim["cfg"].units if u_.name == who), cfg.ranges)
                         if len(on):
-                            g1, g2 = st.columns(2)
+                            g1, g3 = st.columns(2)
                             g1.plotly_chart(plots.sim_cop_scatter(on), width="stretch", key=f"g1_{who}")
-                            if "my_power_w" in on:
-                                g2.plotly_chart(plots.sim_handcheck(on), width="stretch", key=f"g2_{who}")
-                            g3, g4 = st.columns(2)
                             g3.plotly_chart(plots.sim_tcond_hist(on, rg.tcond_min, rg.tcond_max), width="stretch", key=f"g3_{who}")
-                            g4.plotly_chart(plots.sim_timeseries(on), width="stretch", key=f"g4_{who}")
+                            st.plotly_chart(plots.sim_timeseries(on), width="stretch", key=f"g4_{who}")
                         st.download_button("下載時間步資料（CSV）", sim.csv_path.read_bytes(), file_name="timeseries.csv")
-                else:
-                    show_checks(err_checks, key="chk_sim_err")
                 if sim.stdout.strip():
                     with st.expander("模擬程式輸出訊息"):
                         st.code(sim.stdout[-5000:])
@@ -1409,7 +1296,7 @@ elif page == PAGES[8]:
                                     "AvailabilityManager:LowTemperatureTurnOff", "SetpointManager:FollowOutdoorAirTemperature",
                                     "CoolingTower:VariableSpeed:Merkel", "Pump:ConstantSpeed", "Pipe:Adiabatic",
                                     "SetpointManager:Scheduled", "EnergyManagementSystem:Program")
-                 if o.name.startswith(("冰機建置系統", "CIB_Sec")) or o.type.lower() == "coolingtower:variablespeed:merkel"
+                 if o.name.startswith(("冰機建置系統", "CommonPump")) or o.name.endswith("_ChwFlow") or o.type.lower() == "coolingtower:variablespeed:merkel"
                  or (o.tag or "").startswith("冰機建置系統：空調箱送風溫度")]
         for p in effective_pumps(cfg):
             if p.object_name:

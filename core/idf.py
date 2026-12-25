@@ -25,6 +25,7 @@ class IDFObject:
     modified: bool = False
     removed: bool = False
     tag: str = ""                      # 系統自己加的標記（例如「冰機系統新增」）
+    comment: str = ""                  # 系統加在物件正上方的註解區塊（例如【原泵浦配置】），每一行都以 ! 開頭
 
     @property
     def name(self) -> str:
@@ -226,21 +227,91 @@ class IDFDocument:
         parts = []
         for o in self.objects:
             if o.removed:
-                # 保留物件前面的文字（可能是其他物件的說明註解），只拿掉物件本身
-                parts.append(o.pre)
+                # 保留物件前面的文字（可能是其他物件的說明註解），只拿掉物件本身與系統加的註解
+                parts.append(strip_system_comments(o.pre))
                 continue
-            parts.append(o.pre)
             if o.modified:
+                parts.append(strip_system_comments(o.pre) if (o.tag or o.comment) else o.pre)
                 if o.tag:
                     parts.append(f"! {o.tag}\n")
+                if o.comment:          # 註解區塊在物件正上方，中間空一行
+                    parts.append(o.comment.rstrip("\n") + "\n\n")
                 parts.append(self.format_object(o))
-            else:
-                parts.append(o.raw)
+                continue
+            parts.append(o.pre)
+            parts.append(o.raw)
         parts.append(self.tail)
-        return "".join(parts)
+        # 刪掉或新增物件會留下空行，重新上傳好幾次會一直疊加：連續空行壓成一行
+        return re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", "".join(parts))
 
     def save(self, path: str | Path) -> None:
         Path(path).write_text(self.render(), encoding="utf-8")
+
+
+ORIGINAL_PUMP_MARK = "! 【原泵浦配置】"
+SYSTEM_COMMENT = "! 冰機建置系統"
+
+
+def comment_blocks(pre: str, mark: str = ORIGINAL_PUMP_MARK) -> List[List[str]]:
+    """pre 文字裡，每個 mark 標記下面那個被註解的物件：回傳 [[物件型式, 欄位1, 欄位2, ...], ...]（去掉 ! 與 !- 說明）。"""
+    out = []
+    lines = pre.splitlines()
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() == mark.strip():
+            text = []
+            j = i + 1
+            while j < len(lines) and lines[j].lstrip().startswith("!"):
+                body = lines[j].lstrip()[1:].split("!-")[0]
+                text.append(body)
+                j += 1
+                if ";" in body:
+                    break
+            toks = [t.strip() for t in " ".join(text).replace(";", ",").split(",")]
+            while toks and toks[-1] == "":
+                toks.pop()
+            if toks:
+                out.append(toks)
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def strip_system_comments(pre: str) -> str:
+    """拿掉系統之前加的註解（! 冰機建置系統… 標記，以及【原泵浦配置】區塊），重新輸出時才不會一直疊加。"""
+    lines = pre.splitlines(keepends=True)
+    out = []
+    i = 0
+    while i < len(lines):
+        t = lines[i].strip()
+        if t.startswith(SYSTEM_COMMENT):
+            i += 1
+            continue
+        if t.startswith("! ===") and "冰機建置系統" in t:        # 系統加的說明區塊：標題 + 後面連續的註解行
+            i += 1
+            while i < len(lines) and lines[i].strip().startswith("!") and lines[i].strip() != ORIGINAL_PUMP_MARK:
+                i += 1
+            continue
+        if t == ORIGINAL_PUMP_MARK:
+            i += 1
+            while i < len(lines) and lines[i].lstrip().startswith("!"):
+                done = ";" in lines[i].lstrip()[1:].split("!-")[0]
+                i += 1
+                if done:
+                    break
+            if i < len(lines) and not lines[i].strip():      # 區塊後面的空行也拿掉
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    return "".join(out)
+
+
+def commented_object(doc: "IDFDocument", obj_type: str, fields: list) -> str:
+    """把一個物件寫成被註解的樣子：正上方一行【原泵浦配置】，物件每一行前面加 !，欄位順序照 EnergyPlus。"""
+    text = doc.format_object(IDFObject(type=obj_type, fields=[_fmt_value(v) for v in fields]))
+    return ORIGINAL_PUMP_MARK + "\n" + "".join(f"! {l}\n" for l in text.splitlines())
 
 
 def _fmt_value(v) -> str:

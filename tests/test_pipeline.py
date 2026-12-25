@@ -621,8 +621,10 @@ if __name__ == "__main__":
 
 
 def test_primary_secondary_pumps():
-    """一次／二次泵（預設）：每台冰機前面一台定頻一次冰水泵、ConstantFlow；二次泵不放進模擬（原本的冰水泵換成管子、
-    不用 CommonPipe），耗電用 EMS 公式算；冷卻水泵 = 各台冷卻水泵合併；重新上傳輸出檔再做一次結果不變。"""
+    """一次／二次泵（預設）：水路用冰水迴路入口一台「冰機建置系統 冰水共用泵（水力計算用）」（原本的冰水泵改的，最低流量 0），
+    正上方註解寫出原本的泵浦配置（每台前面一行 ! 【原泵浦配置】），冰機 ConstantFlow；
+    一次泵耗電（冰機開就加它那台泵的額定功率）、二次泵耗電（盤管水量）都用 EMS 公式算；冷卻水泵 = 各台冷卻水泵合併；
+    重新上傳輸出檔再做一次結果不變。"""
     from core.plant_edit import undo_primary_secondary
     from core.pipeline import effective_pumps
     cfg, ex = _two_chillers()
@@ -636,50 +638,110 @@ def test_primary_secondary_pumps():
     build_idf(doc, cfg, EXAMPLES)
     text = doc.render()
     d2 = IDFDocument(text, IDD_)
-    lp = d2.all("PlantLoop")[0]
     assert not [o for o in d2.all("PlantLoop") if d2.get_field(o, "Common Pipe Simulation") == "CommonPipe"]
+    assert not d2.all("Pump:ConstantSpeed") or not [o for o in d2.all("Pump:ConstantSpeed") if "一次冰水泵" in o.name]
+    assert not [o for o in d2.all("Pipe:Adiabatic") if o.name.startswith("冰機建置系統")]
+    SH = "冰機建置系統 冰水共用泵（水力計算用）"
+    shared = d2.get("Pump:VariableSpeed", SH)
+    assert shared is not None and d2.get("Pump:VariableSpeed", "Circ Pump") is None
+    assert as_float(d2.get_field(shared, "Design Minimum Flow Rate")) == 0
+    assert as_float(d2.get_field(shared, "Motor Efficiency")) == 0.9
+    assert as_float(d2.get_field(shared, "Fraction of Motor Inefficiencies to Fluid Stream")) == 0
+    exp_shared = cfg.total_chw_m3s() * 33.4 * 9806.65 / cfg.pump_eff               # 只用來定總效率（= 泵浦總效率）
+    assert abs(as_float(d2.get_field(shared, "Design Power Consumption")) - exp_shared) < 1
+    assert abs(as_float(d2.get_field(shared, "Design Maximum Flow Rate")) - cfg.total_chw_m3s()) < 1e-6
+    assert any(SH in b.fields for b in d2.all("Branch"))                              # 參照一起改
+    # 【原泵浦配置】：標記下一行就是被註解的物件，每行前面加 !，到 ; 結束
+    from core.idf import comment_blocks
+    lines = text.splitlines()
+    marks = [i for i, l in enumerate(lines) if l == "! 【原泵浦配置】"]
+    assert len(marks) == len(cfg.units) + 1
+    for i in marks:
+        assert lines[i + 1] in ("!   Pump:ConstantSpeed,", "!   Pump:VariableSpeed,")
+        j = i + 1
+        while ";" not in lines[j].split("!-")[0]:
+            assert lines[j].startswith("!")
+            j += 1
+        assert lines[j].startswith("!")
+    k = next(i for i, l in enumerate(lines) if l.strip().startswith(SH + ",") and l.rstrip().endswith("!- Name"))
+    assert lines[k - 1] == "  Pump:VariableSpeed," and lines[k - 2] == "" and lines[k - 3].startswith("!     Intermittent;")
+    blocks = comment_blocks(shared.pre)
+    assert [b[0] for b in blocks] == ["Pump:ConstantSpeed"] * len(cfg.units) + ["Pump:VariableSpeed"]
+    for u, b in zip(cfg.units, blocks):
+        ch = d2.get("Chiller:Electric:EIR", u.name)
+        assert b[1:4] == [f"冰機建置系統 {u.name} 一次冰水泵", d2.get_field(ch, "Chilled Water Inlet Node Name"),
+                          f"{u.name} 一次冰水泵出口節點"]
+        assert abs(float(b[6]) - pump_power_w(u.user.chw_m3s, u.chp_head_m, cfg.pump_eff)) < 0.1
+        assert b[7:] == ["0.9", "0", "Intermittent"] and len(b) == 10
+    sb = blocks[-1]
+    assert sb[1:4] == ["Circ Pump", d2.get_field(d2.all("PlantLoop")[0], "Demand Side Inlet Node Name"),
+                       "冰機建置系統 二次冰水泵出口節點"]
+    assert sb[9:13] == ["0", "0", "0", "1"] and sb[-1] == "Intermittent" and len(sb) == 15
+    assert abs(float(sb[13]) - 0.3 * cfg.total_chw_m3s()) < 1e-5
     for u in cfg.units:
-        pump = d2.get("Pump:ConstantSpeed", f"冰機建置系統 {u.name} 一次冰水泵")
-        assert pump is not None
-        assert abs(as_float(d2.get_field(pump, "Design Flow Rate")) - u.user.chw_m3s) < 1e-6
         ch = d2.get("Chiller:Electric:EIR", u.name)
         assert d2.get_field(ch, "Chiller Flow Mode") == "ConstantFlow"
-        br = [b for b in d2.all("Branch") if u.name in b.fields]
-        b = [b for b in br if f"冰機建置系統 {u.name} 一次冰水泵" in b.fields][0]
-        assert b.fields[2] == "Pump:ConstantSpeed" and b.fields[6] == "Chiller:Electric:EIR"
-        assert b.fields[5] == b.fields[8] == d2.get_field(ch, "Chilled Water Inlet Node Name")    # 泵浦出口 = 冰機入口
-    assert d2.get("Pump:VariableSpeed", "Circ Pump") is None                          # 二次泵不放進模擬
-    pipe = d2.get("Pipe:Adiabatic", "冰機建置系統 冰水一次側入口管（原 Circ Pump）")
-    assert pipe is not None
-    prog = d2.get("EnergyManagementSystem:Program", "CIB_SecPumpProgram")
-    assert prog is not None and all(len(l) <= 100 for l in prog.fields)                # EnergyPlus 欄位最多 100 字元
-    exp_sec = pump_power_w(cfg.total_chw_m3s(), 33.4, cfg.pump_eff)                # 二次泵設計耗電
-    assert any(f"{round(exp_sec, 1):.2f}" in l for l in prog.fields)
-    assert any(f"{cfg.total_chw_m3s() * 998.0:.4f}" in l for l in prog.fields)
-    sensors = d2.all("EnergyManagementSystem:Sensor")
-    assert sensors and all(o.fields[2] == "System Node Mass Flow Rate" for o in sensors)
-    met = d2.all("EnergyManagementSystem:MeteredOutputVariable")
-    assert met and met[0].fields[4:7] == ["Electricity", "Plant", "Pumps"]
+    # 共用泵 EMS：放在 IDF 最後面，標題註解 + 每台冰機、盤管、共用泵的感測、揚程致動、一個程式
+    ems_types = ["EnergyManagementSystem:Sensor", "EnergyManagementSystem:Actuator",
+                 "EnergyManagementSystem:ProgramCallingManager", "EnergyManagementSystem:Program"]
+    tail_types = [o.type for o in d2.objects[-(len(cfg.units) + 5):]]
+    assert tail_types == ["EnergyManagementSystem:Sensor"] * (len(cfg.units) + 2) + ems_types[1:]
+    first_ems = d2.objects[-(len(cfg.units) + 5)]
+    assert "! ===================== 冰機建置系統：共用泵 EMS（還原原系統一次泵＋二次泵的耗電與熱） =====================" in first_ems.pre
+    assert f"總效率 = {round(cfg.total_chw_m3s(), 6):g} × 327542 / " in first_ems.pre and "= 0.78\n" in first_ems.pre
+    sens = {o.fields[0]: o.fields[1:] for o in d2.all("EnergyManagementSystem:Sensor")}
+    for u in cfg.units:
+        n = u.name.replace("-", "_").replace(" ", "_")
+        assert sens[f"{n}_ChwFlow"] == [u.name, "Chiller Evaporator Mass Flow Rate"]
+    assert sens["Coil_ChwFlow"][1] == "System Node Mass Flow Rate"
+    assert sens["CommonPump_Flow"] == [SH, "Pump Mass Flow Rate"]
+    act = d2.all("EnergyManagementSystem:Actuator")
+    assert len(act) == 1 and act[0].fields == ["CommonPump_DP", SH, "Pump", "Pump Pressure Rise"]
+    mgr = d2.all("EnergyManagementSystem:ProgramCallingManager")
+    assert len(mgr) == 1 and mgr[0].fields == ["CommonPump Heat Manager", "BeginTimestepBeforePredictor", "CommonPump_Heat"]
+    prog = d2.get("EnergyManagementSystem:Program", "CommonPump_Heat")
+    lines = [l.strip() for l in prog.fields[1:]]
+    assert all(len(l) <= 100 for l in prog.fields)
+    for u in cfg.units:
+        assert f"SET P1 = P1 + {pump_power_w(u.user.chw_m3s, u.chp_head_m, cfg.pump_eff):.1f}".rstrip("0").rstrip(".") in lines
+    exp_sec = round(pump_power_w(cfg.total_chw_m3s(), 33.4, cfg.pump_eff), 1)
+    assert f"SET P2 = {exp_sec:g} * PLR * PLR * PLR" in lines
+    assert f"SET Q2 = @Max Q2 {round(0.3 * cfg.total_chw_m3s(), 6):g}" in lines
+    assert f"SET PLR = Q2 / {round(cfg.total_chw_m3s(), 6):g}" in lines
+    assert lines[-1] == "SET CommonPump_DP = DP" and "SET DP = (P1 + P2) * 0.78 / Q" in lines
+    assert not d2.all("EnergyManagementSystem:MeteredOutputVariable", "EnergyManagementSystem:OutputVariable",
+                      "EnergyManagementSystem:GlobalVariable")
+    assert "CIB_" not in text
     cp = d2.get("Pump:VariableSpeed", "Cond Circ Pump")
     expect_w = sum(pump_power_w(u.user.cw_m3s, u.cwp_head_m, cfg.pump_eff) for u in cfg.units)
     assert abs(as_float(d2.get_field(cp, "Design Power Consumption")) - expect_w) < 1
     # 重新上傳：還原後再做一次，結果一樣
     d3 = IDFDocument(text, IDD_)
     undo_primary_secondary(d3)
-    assert not [o for o in d3.all("Pump:ConstantSpeed") if "一次冰水泵" in o.name]
-    assert d3.get("Pipe:Adiabatic", "冰機建置系統 冰水一次側入口管（原 Circ Pump）") is None
-    assert d3.get("Pump:VariableSpeed", "Circ Pump") is not None                      # 換回泵浦
+    assert d3.get("Pump:VariableSpeed", "Circ Pump") is not None                      # 改回原本的名稱
+    assert not [o for o in d3.all("Pump:VariableSpeed") if "共用" in o.name]
     assert not d3.all("EnergyManagementSystem:Program")
     d4 = IDFDocument(text, IDD_)
     cfg.chiller_object = cfg.units[0].name
     cfg.pumps = default_pumps(cfg, d4, analyze(d4, cfg.chiller_object))
     assert cfg.pumps[0].object_name == "Circ Pump"
     build_idf(d4, cfg, EXAMPLES)
-    norm = lambda t: [l.split("!-")[0].strip() for l in t.splitlines() if l.strip() and not l.strip().startswith("!")]
-    assert norm(d4.render()) == norm(text)
-    # 檢查：揚程 0 → fail
+    assert d4.render() == text                                                      # 註解也不會疊加
+    # 單台泵浦：名稱不含「水力計算用」、沒有【原泵浦配置】、不用 EMS
+    d5 = IDFDocument(text, IDD_)
+    cfg.pump_system = "single"
+    cfg.pumps = default_pumps(cfg, d5, analyze(d5, cfg.chiller_object))
+    build_idf(d5, cfg, EXAMPLES)
+    t5 = d5.render()
+    assert "水力計算用" not in t5 and "原泵浦配置" not in t5 and "EnergyManagementSystem" not in t5
+    assert d5.get("Pump:VariableSpeed", "Circ Pump") is not None
+    cfg.pump_system = "primary_secondary"
+    # 檢查：揚程 0 → fail；共用泵、兩個公式都有 → pass
+    from core.checks import check_primary_secondary, check_pumps_and_building
+    chk = check_pumps_and_building(cfg, d2, analyze(d2, cfg.units[0].name))
+    for item in ("水路：冰水迴路入口一台共用變頻泵", "共用泵 EMS：耗電與熱照原本的系統算"):
+        assert any(c.item == item and c.level == "pass" for c in chk), item
     cfg.units[0].chp_head_m = 0
-    from core.checks import check_primary_secondary
     assert any(c.level == "fail" and "一次冰水泵揚程" in c.item for c in check_primary_secondary(cfg))
 
 
@@ -721,22 +783,82 @@ def test_supply_air_singlezone_replaced():
 
 
 def test_secondary_ems_many_coils():
-    """盤管很多時，流量加總分好幾行，每行都不超過 100 字元。"""
-    from core.plant_edit import apply_secondary_pump_ems
-    from core.pipeline import effective_pumps
+    """盤管很多時，盤管流量加總分好幾行，每行都不超過 100 字元；感測名稱 Coil1_ChwFlow…"""
     import core.plant_edit as pe
     cfg, _ = _two_chillers()
     doc = IDFDocument.load(BUILDING, IDD_)
     cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
-    sec = [p for p in effective_pumps(cfg) if p.role == "chw"][0]
     orig = pe.demand_coil_inlets
     pe.demand_coil_inlets = lambda d, f: [(f"Coil {k}", f"Coil {k} Water Inlet Node") for k in range(23)]
     try:
-        apply_secondary_pump_ems(doc, cfg, "Big Chiller", sec)
+        build_idf(doc, cfg, EXAMPLES)
     finally:
         pe.demand_coil_inlets = orig
-    prog = doc.get("EnergyManagementSystem:Program", "CIB_SecPumpProgram")
-    assert len(doc.all("EnergyManagementSystem:Sensor")) == 23
+    prog = doc.get("EnergyManagementSystem:Program", "CommonPump_Heat")
+    sens = [o for o in doc.all("EnergyManagementSystem:Sensor") if o.fields[0].startswith("Coil")]
+    assert [o.fields[0] for o in sens] == [f"Coil{k}_ChwFlow" for k in range(1, 24)]
     assert all(len(l) <= 100 for l in prog.fields)
-    assert sum(l.count("CIB_SecF") - l.count("CIB_SecFlow") - l.count("CIB_SecFrac") for l in prog.fields
-               if l.startswith("SET CIB_SecFlow = CIB_SecFlow")) == 23
+    adds = [l.strip() for l in prog.fields if l.strip().startswith("SET CoilFlow = CoilFlow + ")]
+    assert len(adds) == 6 and sum(l.count("_ChwFlow") for l in adds) == 23
+    assert any(l.strip() == "IF CoilFlow > 0.000001" for l in prog.fields)
+
+def test_tower_free_convection_ua(tmp_path):
+    """自然對流 UA：跑一次短模擬讀滿速 UA，× 0.1 填進去（其他欄位不動）；設定沒變用存下來的值；檢查會提醒 autocalculate。"""
+    import core.sim_runner as sr
+    from core.sim_runner import SimResult
+    from core.tower_ua import FREE_UA, TOWER_TYPE, fix_free_convection_ua, read_full_ua, towers_to_fix
+    from core.checks import check_towers
+    cfg, ex = _two_chillers()
+    doc = IDFDocument.load(BUILDING, IDD_)
+    cfg.pumps = default_pumps(cfg, doc, analyze(doc, "Big Chiller"))
+    build_idf(doc, cfg, EXAMPLES)
+    tw = doc.all(TOWER_TYPE)[0]
+    assert towers_to_fix(doc) == [tw]
+    lv = {c.item: c.level for c in check_towers(cfg, doc, analyze(doc, cfg.units[0].name))}
+    assert lv[f"{tw.name} 自然對流 UA"] == "warn"
+    eio = (" Component Sizing Information, CoolingTower:VariableSpeed:Merkel, BIG TOWER, "
+           "U-Factor Times Area Value at Full Speed Air Flow Rate [W/C], 476529.52920\n"
+           " Component Sizing Information, CoolingTower:VariableSpeed:Merkel, BIG TOWER, "
+           "U-Factor Times Area Value at Free Convection Air Flow Rate [W/C], -99999.00000\n")
+    assert read_full_ua(eio) == {"BIG TOWER": 476529.5292}
+    calls = []
+
+    def fake_run(eplus_dir, text, epw, variables, work_dir, kinds, tag, cb, timeout):
+        calls.append(text)
+        out = tmp_path / f"run{len(calls)}" / "eplus"
+        out.mkdir(parents=True)
+        (out / "eplusout.eio").write_text(eio)
+        return SimResult(ok=True, message="ok", out_dir=out.parent, csv_path=out / "x.csv", err_path=out / "eplusout.err",
+                         meta={}, stdout="")
+    orig = sr.run_job
+    sr.run_job = fake_run
+    epw = tmp_path / "w.epw"
+    epw.write_text("x")
+    try:
+        before = [list(o.fields) for o in doc.all(TOWER_TYPE)]
+        r = fix_free_convection_ua(doc, IDD_, "/fake/EnergyPlus-24.1", str(epw), tmp_path, tmp_path / "ua.json")
+        assert r["error"] == "" and r["towers"][tw.name]["free_ua"] == round(476529.5292 * 0.1, 2)
+        after = doc.all(TOWER_TYPE)[0].fields
+        k = IDD_.obj(TOWER_TYPE).index(FREE_UA)
+        assert [i for i, (a, b) in enumerate(zip(before[0], after)) if a != b] == [k]          # 只改自然對流 UA
+        lv = {c.item: c.level for c in check_towers(cfg, doc, analyze(doc, cfg.units[0].name))}
+        assert lv[f"{tw.name} 自然對流 UA"] == "pass"
+        # 同樣的冷卻水塔設定：用存下來的值，不再跑模擬
+        doc2 = IDFDocument.load(BUILDING, IDD_)
+        build_idf(doc2, cfg, EXAMPLES)
+        r2 = fix_free_convection_ua(doc2, IDD_, "/fake/EnergyPlus-24.1", str(epw), tmp_path, tmp_path / "ua.json")
+        assert len(calls) == 1 and r2["towers"][tw.name]["cached"]
+        # 冷卻水塔設定改了：重跑
+        cfg.towers.wetbulb = 28.0
+        doc3 = IDFDocument.load(BUILDING, IDD_)
+        build_idf(doc3, cfg, EXAMPLES)
+        fix_free_convection_ua(doc3, IDD_, "/fake/EnergyPlus-24.1", str(epw), tmp_path, tmp_path / "ua.json")
+        assert len(calls) == 2
+        # 沒有氣象檔：不改，回報原因
+        doc4 = IDFDocument.load(BUILDING, IDD_)
+        cfg.towers.wetbulb = 27.0
+        build_idf(doc4, cfg, EXAMPLES)
+        r4 = fix_free_convection_ua(doc4, IDD_, "/fake/EnergyPlus-24.1", "", tmp_path, tmp_path / "ua.json")
+        assert "氣象檔" in r4["error"] and towers_to_fix(doc4)
+    finally:
+        sr.run_job = orig

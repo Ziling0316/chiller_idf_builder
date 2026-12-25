@@ -304,6 +304,19 @@ def check_towers(cfg: ProjectConfig, doc: IDFDocument, topo: Topology) -> List[C
     out.append(Check(lvl, G, "設計條件", f"進水 {t.t_in:g}°C → 出水 {t.t_out:g}°C（溫差 {rng:g}°C），濕球 {t.wetbulb:g}°C，接近溫度 {appr:g}°C",
                      {"fail": "出水溫度要高於濕球、進水溫度要高於出水溫度，不然 EnergyPlus 算不出冷卻水塔大小。",
                       "warn": "接近溫度很小，算出來的冷卻水塔會很大；一般設計大約 3～5°C，請確認設備表。", "pass": ""}[lvl]))
+    from .tower_ua import FREE_UA, TOWER_TYPE
+    for tw in doc.all(TOWER_TYPE):
+        v = as_float(doc.get_field(tw, FREE_UA))
+        if v is None:
+            out.append(Check("warn", G, f"{tw.name} 自然對流 UA",
+                             "還是 autocalculate：EnergyPlus 的錯誤會讓它變成 −99999，模擬時風扇不開也很會散熱，"
+                             "風扇和冰機耗電偏低、冰機 COP 偏高。",
+                             "設定 EnergyPlus 安裝位置與氣象檔後，產生 IDF 時系統會自動填成滿速 UA × 0.1。"))
+        elif v <= 0:
+            out.append(Check("warn", G, f"{tw.name} 自然對流 UA", f"{v:g} W/°C，應該是正數。"))
+        else:
+            out.append(Check("pass", G, f"{tw.name} 自然對流 UA",
+                             f"{v:,.0f} W/°C（滿速 UA × 0.1，由系統先跑一次模擬取得；避開 EnergyPlus 的 −99999 錯誤）"))
     tot_cw_lpm = sum(u.user.cw_lpm for u in cfg.units)
     ratio = t.total_flow_lpm() / tot_cw_lpm if tot_cw_lpm else 0
     ok = 0.8 <= ratio <= 1.25
@@ -349,8 +362,8 @@ def check_primary_secondary(cfg: ProjectConfig) -> List[Check]:
                     f"{pump_power_w(u.user.chw_m3s, u.chp_head_m, cfg.pump_eff) / 1000:.1f} kW，"
                     f"冷卻水泵 {u.user.cw_lpm:,.0f} LPM／{u.cwp_head_m:g} m／"
                     f"{pump_power_w(u.user.cw_m3s, u.cwp_head_m, cfg.pump_eff) / 1000:.1f} kW")
-    out.append(Check("info", G, "每台冰機的定頻泵浦（耗電 = 水量 × 揚程 ÷ 總效率）", "；".join(rows),
-                     "泵浦設備表寫的是馬達額定 kW，實際耗電通常比較低，這裡用水量和揚程算。"))
+    out.append(Check("info", G, "每台冰機的定速泵浦（耗電 = 水量 × 揚程 ÷ 總效率）", "；".join(rows),
+                     "泵浦設備表寫的是馬達額定 kW，實際耗電通常比較低，這裡用水量和揚程算。一次冰水泵：冰機開就算這個功率。"))
     if not 0.4 <= cfg.pump_eff <= 0.95:
         out.append(Check("warn", G, "泵浦總效率", f"{cfg.pump_eff:g}", "泵浦效率 × 馬達效率通常在 0.6～0.85 之間。"))
     heads = {round(u.cwp_head_m, 3) for u in cfg.units}
@@ -358,7 +371,7 @@ def check_primary_secondary(cfg: ProjectConfig) -> List[Check]:
         out.append(Check("info", G, "冷卻水泵合併計算",
                          "各台冷卻水泵揚程不同。EnergyPlus 裡冷卻水泵是一台變頻泵浦、耗電跟流量成正比，揚程用水量加權平均，"
                          "所以單開某一台冰機時，冷卻水泵耗電會和實際那台泵浦差幾個百分比。"))
-    out.append(Check("info", G, "Chiller Flow Mode", "一次冰水泵是定頻：所有冰機設成 ConstantFlow（開機時冰水量固定）。"))
+    out.append(Check("info", G, "Chiller Flow Mode", "一次冰水泵是定速：所有冰機設成 ConstantFlow（開機時冰水量固定）。"))
     return out
 
 
@@ -416,19 +429,30 @@ def check_pumps_and_building(cfg: ProjectConfig, doc: IDFDocument, topo: Topolog
         role = ("二次冰水泵" if ps_mode else "冰水泵") if ps.role == "chw" else "冷卻水泵"
         if not ps.object_name:
             if ps_mode and ps.role == "chw":
-                out.append(Check("fail", G, role, "建築檔冰水迴路上找不到冰水泵。",
-                                 "一次／二次泵會把它換成管子（二次泵不放進模擬）；找不到時原本的設定會和一次泵衝突。"))
+                out.append(Check("fail", G, "冰水共用變頻泵", "建築檔冰水迴路供應端找不到冰水泵。",
+                                 "一次／二次泵要把它改成水路用的共用變頻泵；找不到時冰水迴路沒有泵浦送水。"))
             else:
                 out.append(Check("warn", G, f"{role}", "沒有指定要修改哪一台泵浦，這台泵浦會維持建築檔原本的設定。"))
             continue
         obj = doc.find_by_name(ps.object_name, PUMP_TYPES)
         if ps_mode and ps.role == "chw":
-            has_ems = any(o.fields and o.fields[0] == "CIB_SecPumpProgram" for o in doc.all("EnergyManagementSystem:Program"))
-            out.append(Check("pass" if has_ems else "warn", G, "二次冰水泵不放進模擬，耗電用公式算",
-                             (f"「{ps.object_name}」已換成一段管子；" if obj is None else "") +
-                             ("耗電由盤管冰水量加總套公式算（輸出變數 Secondary Chilled Water Pump Electricity Rate，記進 Pumps 電表）"
-                              if has_ems else "找不到盤管（冰水迴路需求端沒有設備），二次泵耗電沒辦法算"),
-                             "EnergyPlus 的 CommonPipe 會把二次泵的流量硬塞給盤管，盤管熱量多算好幾倍，所以二次泵不放進模擬。"))
+            if obj is None:
+                from .plant_edit import shared_pump_name
+                obj = doc.find_by_name(shared_pump_name(ps.object_name), PUMP_TYPES)
+            progs = {o.fields[0] for o in doc.all("EnergyManagementSystem:Program") if o.fields}
+            out.append(Check("pass" if obj is not None else "fail", G, "水路：冰水迴路入口一台共用變頻泵",
+                             f"「{obj.name}」最大 {cfg.total_chw_m3s() * 60000:,.0f} LPM（各台冰機冰水量加總）、最低流量 0"
+                             if obj is not None else "找不到共用變頻泵",
+                             "盤管要多少水就送多少，冰機開時至少送它的額定冰水量；這台泵只為了讓水路算對。"))
+            ok_heat = "CommonPump_Heat" in progs
+            ncoil = sum(1 for o in doc.all("EnergyManagementSystem:Sensor")
+                        if o.fields and o.fields[0].startswith("Coil") and o.fields[0].endswith("_ChwFlow"))
+            out.append(Check("pass" if ok_heat else "fail", G, "共用泵 EMS：耗電與熱照原本的系統算",
+                             f"IDF 最後面的 CommonPump_Heat 每個時間步開頭改共用泵的揚程：耗電 = 一次泵（運轉中冰機的額定功率）"
+                             f"+ 二次泵（{ncoil} 個盤管的冰水量套原性能曲線），加進冰水的熱 = 0.9 × 耗電。" if ok_heat else
+                             "沒有產生共用泵 EMS，共用泵會照設計耗電算耗電和熱，跟原本的系統不一樣。"))
+            if ok_heat and ncoil == 0:
+                out.append(Check("warn", G, "二次泵耗電", "冰水迴路需求端找不到盤管，二次泵耗電一直是 0。"))
         elif obj is None:
             out.append(Check("fail", G, f"{role}", f"建築檔裡找不到「{ps.object_name}」。"))
             continue

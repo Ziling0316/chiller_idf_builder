@@ -19,9 +19,9 @@ from .idf import IDFDocument, IDFObject, as_float
 from .spec import ProjectConfig, PumpSettings, pump_power_w
 from .designday import apply_design_days
 from .schedules import apply_oa_lockout, apply_schedules
-from .plant_edit import (apply_cw_setpoint, apply_primary_secondary, apply_tower_spec, clone_chiller, merge_towers,
-                         remove_other_chillers, rename_object, set_operation, undo_primary_secondary, is_primary_pump,
-                         apply_secondary_pump_ems)
+from .plant_edit import (apply_cw_setpoint, apply_primary_secondary, apply_common_pump_ems,
+                         remove_secondary_pump_ems, is_shared_pump, apply_tower_spec, clone_chiller, merge_towers,
+                         remove_other_chillers, rename_object, set_operation, undo_primary_secondary, is_primary_pump)
 from .topology import CHILLER_TYPES, PUMP_TYPES, Topology, analyze
 
 
@@ -317,7 +317,7 @@ def build_idf(doc: IDFDocument, cfg: ProjectConfig, examples, weather: Optional[
     topo = analyze(doc, first)
     ps_mode = cfg.pump_system == "primary_secondary"
     for ps in effective_pumps(cfg):
-        if ps.object_name and not (ps_mode and ps.role == "chw"):     # 一次／二次泵：二次泵不放進模擬，不用改
+        if ps.object_name and not (ps_mode and ps.role == "chw"):
             _apply_pump(doc, ed, ps)
     if ps_mode:
         sec = _pump_for(cfg, "chw")
@@ -326,12 +326,12 @@ def build_idf(doc: IDFDocument, cfg: ProjectConfig, examples, weather: Optional[
             sp = sp.pumps() if sp else []
             sec = PumpSettings(role="chw", object_name=sp[0].name) if len(sp) == 1 else None
         if sec is None:
-            raise ValueError("一次／二次泵需要在步驟 6 選冰水迴路上的冰水泵（會變成二次冰水泵）")
-        for t, n, fld, v in apply_primary_secondary(doc, cfg, first, sec.object_name):
-            ed.log(t, n, fld, "", v, "一次／二次泵")
+            raise ValueError("一次／二次泵需要冰水迴路供應端有一台冰水泵（會改成水路用的共用變頻泵）")
+        _apply_pump(doc, ed, shared_pump_settings(cfg, sec))
         sec_eff = next((p for p in effective_pumps(cfg) if p.role == "chw"), None)
-        for t, n, fld, v in apply_secondary_pump_ems(doc, cfg, first, sec_eff):
-            ed.log(t, n, fld, "", v, "二次泵耗電用公式算")
+        for t, n, fld, v in apply_primary_secondary(doc, cfg, first, sec.object_name, sec_eff):
+            ed.log(t, n, fld, "", v, "一次／二次泵：水路用共用變頻泵")
+        remove_secondary_pump_ems(doc)
     if cfg.fixes.fix_loop_max_flow:
         for lp, ps in ((topo.chw_loop, _pump_for(cfg, "chw")), (topo.cw_loop, _pump_for(cfg, "cw"))):
             if lp is None or ps is None:
@@ -370,6 +370,12 @@ def build_idf(doc: IDFDocument, cfg: ProjectConfig, examples, weather: Optional[
             ed.log(t, n, fld, "", v, "冷卻水塔照設備表（變頻冷卻水塔）")
     for t, n, fld, v in apply_cw_setpoint(doc, first, cfg.towers):
         ed.log(t, n, fld, "", v, "冷卻水出水溫度跟著室外濕球")
+
+    # ---- 11. 一次／二次泵：共用泵 EMS 放在 IDF 最後面
+    if ps_mode:
+        sec_eff = next((p for p in effective_pumps(cfg) if p.role == "chw"), None)
+        for t, n, fld, v in apply_common_pump_ems(doc, cfg, first, sec_eff):
+            ed.log(t, n, fld, "", v, "共用泵的耗電與熱 = 原系統一次泵 + 二次泵")
     return ed.changes
 
 
@@ -378,6 +384,26 @@ def _pump_for(cfg: ProjectConfig, role: str) -> Optional[PumpSettings]:
         if p.role == role and p.object_name:
             return p
     return None
+
+
+def shared_pump_settings(cfg: ProjectConfig, sec: PumpSettings) -> PumpSettings:
+    """一次／二次泵時，冰水迴路入口那台共用變頻泵（讓水路算對）：
+    最大流量 = 各台冰機冰水量加總、最低流量 0（盤管要多少就送多少）。
+    設計揚程、設計耗電只用來定這台泵的總效率（= 泵浦總效率），實際揚程由 EMS 每次疊代改，
+    讓耗電 = 一次泵 + 二次泵公式；馬達效率 0.9、損失熱進水比例 0 → 加進冰水的熱 = 0.9 × 耗電。"""
+    from .plant_edit import MOTOR_EFF
+    out = PumpSettings(**{**vars(sec)})
+    out.speed = "variable"
+    out.max_flow_m3s = cfg.total_chw_m3s()
+    if not out.head_m:
+        out.head_m = SECONDARY_HEAD_M
+    out.power_w = round(out.max_flow_m3s * out.head_pa / cfg.pump_eff, 1)     # 總效率剛好 = 泵浦總效率
+    out.min_flow_frac = 0.0
+    out.curve_order = "linear"
+    out.control_type = "Intermittent"
+    out.motor_eff = MOTOR_EFF
+    out.frac_to_fluid = 0.0
+    return out
 
 
 def condenser_pump_from_units(cfg: ProjectConfig, ps: PumpSettings) -> PumpSettings:
@@ -526,7 +552,8 @@ SECONDARY_HEAD_M = 33.4     # 二次冰水泵揚程預設：海科館 SCP-D1～D
 
 def default_pumps(cfg: ProjectConfig, doc: IDFDocument, topo: Topology) -> List[PumpSettings]:
     """從建築 IDF 找到冰水泵、冷卻水泵，帶入最大流量（= 冰機額定水量）、揚程等預設值。"""
-    if any(is_primary_pump(o.name) for o in doc.all("Pump:ConstantSpeed")):
+    if any(is_primary_pump(o.name) or is_shared_pump(o.name) for o in doc.all(*PUMP_TYPES)) or \
+            any(o.name.startswith("冰機建置系統 冰水一次側入口管") for o in doc.all("Pipe:Adiabatic")):
         doc = copy.deepcopy(doc)              # 系統之前輸出的檔案：先還原一次／二次泵再找泵浦
         undo_primary_secondary(doc)
         names = [n for _, n in topo.chillers] if topo.chillers else []

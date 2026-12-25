@@ -240,26 +240,8 @@ def test_walkthrough():
     # 7 檢查（含假模擬）
     at.sidebar.radio[0].set_value(PAGES[7]).run()
     _ok(at, "page6")
-    md = " ".join(m.value for m in at.markdown)
-    assert "還沒算建築的冰水迴路尖峰負載" in md
-    [b for b in at.button if b.label == "▶ 計算建築的冰水迴路尖峰負載"][0].click().run()   # 用系統產生的 IDF 算
-    _ok(at, "page7-load")
-    md = " ".join(m.value for m in at.markdown)
-    assert "÷ 冰機總能力 1,406 kW" in md, md[:3000]
-    near = [x.value for x in list(at.error) + list(at.warning) + list(at.success) if "冰水迴路尖峰" in x.value]
-    assert near and "÷ 冰機總能力 1,406 kW" in near[0]                       # 結果直接顯示在按鈕下面
-    # 步驟 5 改了（室內溫度）→ 要重算；步驟 6 改了 → 不用重算
-    cfg_ = at.session_state["cfg"]
-    cfg_.towers.cw_approach = 4.0
-    at.run()
-    assert "÷ 冰機總能力 1,406 kW" in " ".join(m.value for m in at.markdown)
-    old_t = dict(cfg_.schedules.zone_cooling)
-    cfg_.schedules.zone_cooling["夏"] = 25.0
-    at.run()
-    assert "還沒算建築的冰水迴路尖峰負載" in " ".join(m.value for m in at.markdown)
-    cfg_.schedules.zone_cooling.update(old_t)
-    cfg_.towers.cw_approach = 3.0
-    at.run()
+    assert not [b for b in at.button if "冰水迴路尖峰" in b.label]                    # 建築負載那一段拿掉了
+    assert not [r for r in at.radio if r.label in ("模擬期間", "計算方式")]              # 模擬期間固定全年
     run_btn = [b for b in at.button if "執行模擬檢查" in b.label][0]
     run_btn.click().run()
     errs = _ok(at, "page6-sim")
@@ -267,7 +249,8 @@ def test_walkthrough():
     assert sim and sim["result"].ok, (errs, sim["result"].stdout if sim else None)
     assert sim["chillers"] == ["LMW-200AFV", "LMW-200AFV-2"]
     md = " ".join(m.value for m in at.markdown)
-    assert "建築負載跟冰機總能力" in md and "÷ 冰機總能力 1,406 kW" in md     # 步驟 7 的數值檢查有這一項
+    assert "建築負載跟冰機總能力" not in md
+    assert not [m for m in at.metric if m.label in ("完成", "Warning", "Severe", "Fatal")]   # 模擬檢查只留 Severe／Fatal 訊息與圖
     # 8 輸出
     at.sidebar.radio[0].set_value(PAGES[8]).run()
     _ok(at, "page7")
